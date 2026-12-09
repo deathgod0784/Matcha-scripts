@@ -1,0 +1,1876 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local player = Players.LocalPlayer
+local gui = player:WaitForChild("PlayerGui")
+
+local rng = {}
+
+function rng:NextInteger(a, b)
+    return math.random(a, b)
+end
+
+function rng:NextNumber(a, b)
+    return a + (b - a) * math.random()
+end
+
+local env = type(getgenv) == "function" and getgenv() or _G
+local old = env.__ReelSession
+local cachedFishDictionary
+local cachedActiveNode
+local cachedControllers
+local saved = env.__ReelProgress
+
+if type(old) == "table" then
+    if old.layout == "table16-array24-70bb-v1" then
+        cachedFishDictionary = old.library
+        cachedActiveNode = old.activeNode
+        cachedControllers = old.candidateControllers
+    end
+
+    if type(old.ExportProgress) == "function" then
+        local ok, result = pcall(old.ExportProgress)
+        if ok then saved = result end
+    end
+
+    if type(old.Unload) == "function" then
+        pcall(old.Unload)
+    end
+end
+
+local L = {
+    TableTag = 1,
+    TableExponent = 4,
+    TableNodes = 16,
+    TableArray = 24,
+    TableArrayCount = 8,
+    NodeSize = 32,
+    ValueSize = 16,
+    ValueTag = 12,
+    KeyPointer = 16,
+    KeyTag = 28,
+    StringData = 24
+}
+
+local C = {
+    Key = 0x50,
+    FreezeKey = 0x46,
+    Tick = 0.025,
+    CastHold = 0.30,
+    CastCooldown = 1.0,
+    CastTimeout = 2.5,
+    ShakeCooldown = 0.15,
+    NormalWait = 1,
+    NormalDip = 0.15,
+    CatchDelay = 0.9,
+    IdentifyTimeout = 2,
+    MaxBar = 1.1,
+    MinBar = 0.005,
+    StreakMin = 70,
+    StreakMax = 100
+}
+
+local eligible = {
+    Trash = true,
+    Common = true,
+    Uncommon = true,
+    Unusual = true,
+    Rare = true,
+    Legendary = true,
+    Mythical = true
+}
+
+local S = {
+    alive = true,
+    on = false,
+    busy = false,
+    initialized = false,
+    layout = "table16-array24-70bb-v1",
+
+    drawings = {},
+    status = "SCANNING",
+    scanPhase = "Preparing cache",
+    start = os.clock(),
+
+    library = nil,
+    controller = nil,
+    activeNode = nil,
+    candidateControllers = {},
+    awaitingActiveReel = false,
+    lastResolveAt = -100,
+    cache = {},
+    gcResults = nil,
+
+    reel = nil,
+    lastFinished = nil,
+    lastRodState = nil,
+
+    nextCast = 0,
+    lastCast = -100,
+    lastShake = -100,
+    castAttemptAt = nil,
+    lastCatchAt = nil,
+    castAttemptsSinceCatch = 0,
+
+    streak = nil,
+    streakAvailable = false,
+    streakLimit = rng:NextInteger(70, 100),
+    streakObject = nil,
+
+    eligibleCatches = 0,
+    perfectSlots = {},
+    perfectTarget = 0,
+    batchNumber = 1,
+    batchPerfectConfirmed = 0,
+    batchNormalConfirmed = 0,
+
+    writes = 0,
+    keyHeld = false,
+    hasToggled = false,
+
+    freeze = false,
+    freezeHeld = false,
+    freezeCFrame = nil,
+    freezePosition = nil,
+    freezeCharacter = nil,
+    freezeConnections = {},
+    freezeMode = nil,
+    freezeVelocityMode = nil,
+    freezeOrientation = nil,
+    freezeOriginals = nil,
+    freezeRoot = nil,
+
+    validatedReelPtr = nil,
+    invalidReelPtr = nil,
+    lockNoticeAt = -100
+}
+
+env.__ReelSession = S
+
+local function draw(kind, properties)
+    local object = Drawing.new(kind)
+
+    for key, value in pairs(properties) do
+        object[key] = value
+    end
+
+    S.drawings[#S.drawings + 1] = object
+    return object
+end
+
+local uiBG = draw("Square", {
+    Filled = true,
+    Color = Color3.fromRGB(13, 17, 25),
+    Transparency = 0.97,
+    Visible = true
+})
+
+local uiBorder = draw("Square", {
+    Filled = false,
+    Thickness = 1,
+    Color = Color3.fromRGB(54, 64, 80),
+    Transparency = 0.75,
+    Visible = true
+})
+
+local uiStripe = draw("Square", {
+    Filled = true,
+    Color = Color3.fromRGB(87, 161, 230),
+    Transparency = 1,
+    Visible = true
+})
+
+local uiHeader = draw("Text", {
+    Text = "Keybinds",
+    Font = Drawing.Fonts.UI,
+    Size = 12,
+    Color = Color3.fromRGB(147, 160, 180),
+    Outline = false,
+    Visible = true
+})
+
+local uiDivider = draw("Square", {
+    Filled = true,
+    Color = Color3.fromRGB(44, 52, 65),
+    Transparency = 0.8,
+    Visible = true
+})
+
+local uiMiddle = draw("Square", {
+    Filled = true,
+    Color = Color3.fromRGB(36, 45, 58),
+    Transparency = 0.75,
+    Visible = true
+})
+
+local fishDot = draw("Circle", {
+    Radius = 4,
+    NumSides = 24,
+    Thickness = 3,
+    Color = Color3.fromRGB(236, 190, 102),
+    Transparency = 1,
+    Visible = true
+})
+
+local fishTitle = draw("Text", {
+    Text = "Auto Fish",
+    Font = Drawing.Fonts.UI,
+    Size = 14,
+    Color = Color3.fromRGB(235, 241, 249),
+    Outline = false,
+    Visible = true
+})
+
+local fishStatus = draw("Text", {
+    Text = "Scanning",
+    Font = Drawing.Fonts.UI,
+    Size = 11,
+    Color = Color3.fromRGB(236, 190, 102),
+    Outline = false,
+    Visible = true
+})
+
+local fishKeyBG = draw("Square", {
+    Filled = true,
+    Color = Color3.fromRGB(36, 46, 62),
+    Transparency = 1,
+    Visible = true
+})
+
+local fishKey = draw("Text", {
+    Text = "P",
+    Font = Drawing.Fonts.SystemBold,
+    Size = 14,
+    Color = Color3.fromRGB(232, 240, 251),
+    Outline = false,
+    Visible = true
+})
+
+local freezeDot = draw("Circle", {
+    Radius = 4,
+    NumSides = 24,
+    Thickness = 3,
+    Color = Color3.fromRGB(141, 153, 171),
+    Transparency = 1,
+    Visible = true
+})
+
+local freezeTitle = draw("Text", {
+    Text = "Freeze",
+    Font = Drawing.Fonts.UI,
+    Size = 14,
+    Color = Color3.fromRGB(235, 241, 249),
+    Outline = false,
+    Visible = true
+})
+
+local freezeStatus = draw("Text", {
+    Text = "Off",
+    Font = Drawing.Fonts.UI,
+    Size = 11,
+    Color = Color3.fromRGB(141, 153, 171),
+    Outline = false,
+    Visible = true
+})
+
+local freezeKeyBG = draw("Square", {
+    Filled = true,
+    Color = Color3.fromRGB(36, 46, 62),
+    Transparency = 1,
+    Visible = true
+})
+
+local freezeKey = draw("Text", {
+    Text = "F",
+    Font = Drawing.Fonts.SystemBold,
+    Size = 14,
+    Color = Color3.fromRGB(232, 240, 251),
+    Outline = false,
+    Visible = true
+})
+
+local function render()
+    local camera = workspace.CurrentCamera
+    if not camera then return end
+
+    local v = camera.ViewportSize
+    local w, h = 232, 129
+    local x = math.max(8, math.floor(v.X - w - 22))
+    local y = math.max(45, math.floor((v.Y - h) * 0.43))
+
+    local failed = S.status == "INIT FAILED" or S.status == "ERROR"
+    local scanning = not failed and (S.busy or not S.initialized)
+
+    local fishLabel = failed and "Error"
+        or (scanning and "Scanning"
+        or (S.on and "On"
+        or (S.hasToggled and "Off" or "Ready")))
+
+    local fishColor = failed and Color3.fromRGB(239, 112, 123)
+        or (scanning and Color3.fromRGB(236, 190, 102)
+        or (S.on and Color3.fromRGB(98, 220, 165)
+        or (S.hasToggled and Color3.fromRGB(145, 158, 177)
+        or Color3.fromRGB(105, 179, 237))))
+
+    local freezeColor = S.freeze
+        and (S.freezeMode == "Position"
+        and Color3.fromRGB(236, 190, 102)
+        or Color3.fromRGB(98, 220, 165))
+        or Color3.fromRGB(145, 158, 177)
+
+    uiBG.Position = Vector2.new(x, y)
+    uiBG.Size = Vector2.new(w, h)
+    uiBorder.Position = Vector2.new(x, y)
+    uiBorder.Size = Vector2.new(w, h)
+    uiStripe.Position = Vector2.new(x, y)
+    uiStripe.Size = Vector2.new(w, 2)
+    uiHeader.Position = Vector2.new(x + 14, y + 10)
+
+    uiDivider.Position = Vector2.new(x + 12, y + 31)
+    uiDivider.Size = Vector2.new(w - 24, 1)
+    uiMiddle.Position = Vector2.new(x + 12, y + 80)
+    uiMiddle.Size = Vector2.new(w - 24, 1)
+
+    fishDot.Position = Vector2.new(x + 20, y + 52)
+    fishDot.Color = fishColor
+    fishTitle.Position = Vector2.new(x + 34, y + 37)
+    fishStatus.Position = Vector2.new(x + 34, y + 56)
+    fishStatus.Text = fishLabel
+    fishStatus.Color = fishColor
+
+    fishKeyBG.Position = Vector2.new(x + w - 44, y + 45)
+    fishKeyBG.Size = Vector2.new(25, 25)
+    fishKey.Position = Vector2.new(x + w - 36, y + 48)
+    fishKey.Color = scanning
+        and Color3.fromRGB(119, 131, 147)
+        or Color3.fromRGB(232, 240, 251)
+
+    freezeDot.Position = Vector2.new(x + 20, y + 101)
+    freezeDot.Color = freezeColor
+    freezeTitle.Position = Vector2.new(x + 34, y + 85)
+    freezeStatus.Position = Vector2.new(x + 34, y + 104)
+    freezeStatus.Text = not S.freeze and "Off"
+        or (S.freezeMode == "Position" and "Position only" or "On")
+    freezeStatus.Color = freezeColor
+
+    freezeKeyBG.Position = Vector2.new(x + w - 44, y + 93)
+    freezeKeyBG.Size = Vector2.new(25, 25)
+    freezeKey.Position = Vector2.new(x + w - 36, y + 96)
+end
+
+local function status(value)
+    if S.status == value then return end
+    S.status = value
+    render()
+end
+
+local function pointer(v)
+    return type(v) == "number"
+        and v >= 65536
+        and v < 9007199254740992
+        and v % 1 == 0
+end
+
+local function read(kind, address)
+    if not pointer(address) then return nil end
+
+    local ok, result = pcall(memory_read, kind, address)
+
+    if ok then return result end
+    S.lastError = tostring(result)
+end
+
+local function tag(node)
+    if pointer(node) then
+        return read("int", node + L.ValueTag)
+    end
+end
+
+local function write(address, value)
+    if not pointer(address) or tag(address) ~= 3 then
+        return false
+    end
+
+    if type(value) ~= "number"
+        or value ~= value
+        or math.abs(value) == math.huge then
+        return false
+    end
+
+    local ok, result = pcall(memory_write, "double", address, value)
+
+    if ok and result ~= false then
+        S.writes = S.writes + 1
+        return true
+    end
+
+    if not ok then
+        S.lastError = tostring(result)
+    end
+
+    return false
+end
+
+local function keyAt(node)
+    if not pointer(node) then return nil end
+
+    local keyTag = read("int", node + L.KeyTag)
+
+    if type(keyTag) ~= "number" or keyTag % 16 ~= 5 then
+        return nil
+    end
+
+    local p = read("uintptr_t", node + L.KeyPointer)
+    if not pointer(p) then return nil end
+
+    local value = read("string", p + L.StringData)
+    return type(value) == "string" and value or nil
+end
+
+local function tableInfo(p)
+    if not pointer(p)
+        or p % 8 ~= 0
+        or read("byte", p + L.TableTag) ~= 6 then
+        return nil
+    end
+
+    local exponent = read("byte", p + L.TableExponent)
+
+    if type(exponent) ~= "number"
+        or exponent < 0
+        or exponent > 16
+        or exponent % 1 ~= 0 then
+        return nil
+    end
+
+    local base = read("uintptr_t", p + L.TableNodes)
+
+    if not pointer(base) or base % 8 ~= 0 then
+        return nil
+    end
+
+    return base, 2 ^ exponent
+end
+
+local function arraySlot(p, index)
+    if not tableInfo(p) then return nil end
+
+    if type(index) ~= "number"
+        or index < 1
+        or index % 1 ~= 0 then
+        return nil
+    end
+
+    local count = read("int", p + L.TableArrayCount)
+    local base = read("uintptr_t", p + L.TableArray)
+
+    if type(count) ~= "number"
+        or count < index
+        or count > 1048576
+        or not pointer(base)
+        or base % 8 ~= 0 then
+        return nil
+    end
+
+    local slot = base + (index - 1) * L.ValueSize
+    if tag(slot) ~= 3 then return nil end
+
+    local value = read("double", slot)
+
+    if type(value) ~= "number"
+        or value ~= value
+        or math.abs(value) == math.huge then
+        return nil
+    end
+
+    return slot
+end
+
+local function valueAt(node)
+    local t = tag(node)
+
+    if t == 6 or t == 7 then
+        return read("uintptr_t", node), t
+    end
+
+    if t == 5 then
+        local p = read("uintptr_t", node)
+        return pointer(p) and read("string", p + L.StringData) or nil, t
+    end
+
+    if t == 3 then return read("double", node), t end
+    if t == 1 then return read("byte", node), t end
+
+    return nil, t
+end
+
+local fieldCache, fieldCacheCount = {}, 0
+
+local function field(p, name)
+    local base, count = tableInfo(p)
+    if not base or not S.alive then return nil end
+
+    local cached = fieldCache[p]
+
+    if not cached or cached.base ~= base or cached.count ~= count then
+        if fieldCacheCount >= 128 then
+            fieldCache, fieldCacheCount = {}, 0
+        end
+
+        cached = {
+            base = base,
+            count = count,
+            names = {}
+        }
+
+        fieldCache[p] = cached
+        fieldCacheCount = fieldCacheCount + 1
+    end
+
+    local hit = cached.names[name]
+    if hit and keyAt(hit) == name then return hit end
+
+    cached.names[name] = nil
+
+    for i = 0, count - 1 do
+        if not S.alive then return nil end
+
+        local n = base + i * L.NodeSize
+
+        if keyAt(n) == name then
+            cached.names[name] = n
+            return n, i
+        end
+
+        if i > 0 and i % 256 == 0 then
+            task.wait()
+
+            if read("uintptr_t", p + L.TableNodes) ~= base
+                or select(2, tableInfo(p)) ~= count then
+                return nil
+            end
+        end
+    end
+end
+
+local function addr(entry)
+    if type(entry) == "number" then return entry end
+
+    if type(entry) == "table" then
+        return entry.addr or entry.address
+    end
+end
+
+local function validActiveNode(node)
+    if keyAt(node) ~= "ActiveReel" then return false end
+
+    local t = tag(node)
+    if t == 0 then return true end
+    if t ~= 6 then return false end
+
+    local p = read("uintptr_t", node)
+    local fish = field(p, "fish")
+    local ready = field(p, "ready")
+    local mods = field(p, "_active_modifiers")
+
+    return fish ~= nil
+        and ready ~= nil
+        and tag(ready) == 1
+        and mods ~= nil
+        and tag(mods) == 6
+end
+
+local function validLibrary(p)
+    local sample = field(p, "Trout")
+
+    if not sample or tag(sample) ~= 6 then
+        return false
+    end
+
+    local fish = read("uintptr_t", sample)
+    local rarityNode = field(fish, "Rarity")
+
+    return rarityNode ~= nil
+        and tag(rarityNode) == 5
+        and select(1, valueAt(rarityNode)) == "Common"
+end
+
+local function validControllerCandidate(p)
+    local n = field(p, "StartReel")
+    return n ~= nil and tag(n) == 7
+end
+
+local function scanGCOnce(needFish, needReel)
+    local names = {}
+
+    if needFish then
+        names[#names + 1] = "fish"
+    end
+
+    if needReel then
+        names[#names + 1] = "StartReel"
+        names[#names + 1] = "ActiveReel"
+    end
+
+    local started = os.clock()
+    local ok, entries = pcall(getgc, names)
+
+    if not ok or type(entries) ~= "table" then
+        S.lastError = ok
+            and "getgc returned no table"
+            or tostring(entries)
+        return nil
+    end
+
+    return entries, os.clock() - started
+end
+
+local function findLibrary(entries)
+    local seen = {}
+
+    for _, entry in pairs(entries) do
+        local n = addr(entry)
+
+        if keyAt(n) == "fish" and tag(n) == 6 then
+            local p = read("uintptr_t", n)
+
+            if pointer(p) and not seen[p] then
+                seen[p] = true
+
+                if validLibrary(p) then
+                    return p
+                end
+            end
+        end
+
+        if not S.alive then return nil end
+    end
+end
+
+local function findControllerCandidates(entries)
+    local seenNodes = {}
+    local seenPtrs = {}
+    local candidates = {}
+
+    for _, entry in pairs(entries) do
+        local center = addr(entry)
+
+        if keyAt(center) == "StartReel" and tag(center) == 7 then
+            for delta = -128, 128 do
+                if not S.alive then return candidates end
+
+                local n = center + delta * L.NodeSize
+
+                if not seenNodes[n] then
+                    seenNodes[n] = true
+
+                    if keyAt(n) == "__index" and tag(n) == 6 then
+                        local p = read("uintptr_t", n)
+
+                        if pointer(p) and not seenPtrs[p] then
+                            seenPtrs[p] = true
+
+                            if validControllerCandidate(p) then
+                                candidates[#candidates + 1] = p
+                            end
+                        end
+                    end
+                end
+
+                if delta % 64 == 0 then
+                    task.wait()
+                end
+            end
+        end
+    end
+
+    return candidates
+end
+
+local function findController(entries)
+    S.candidateControllers = findControllerCandidates(entries)
+
+    local pendingController
+    local pendingNode
+
+    for _, p in ipairs(S.candidateControllers) do
+        local n = field(p, "ActiveReel")
+
+        if validActiveNode(n) then
+            if tag(n) == 6 then return p, n end
+            pendingController, pendingNode = p, n
+        end
+    end
+
+    for _, entry in pairs(entries) do
+        local n = addr(entry)
+
+        if validActiveNode(n) then
+            if tag(n) == 6 then return nil, n end
+            if not pendingNode then pendingNode = n end
+        end
+    end
+
+    return pendingController, pendingNode
+end
+
+local function resolveActiveOnReel()
+    if S.controller then
+        S.activeNode = field(S.controller, "ActiveReel")
+    end
+
+    if validActiveNode(S.activeNode) and tag(S.activeNode) == 6 then
+        S.awaitingActiveReel = false
+        return
+    end
+
+    local now = os.clock()
+    if now - S.lastResolveAt < 0.18 then return end
+
+    S.lastResolveAt = now
+
+    for _, p in ipairs(S.candidateControllers) do
+        local n = field(p, "ActiveReel")
+
+        if tag(n) == 6 and validActiveNode(n) then
+            S.controller, S.activeNode = p, n
+            S.awaitingActiveReel = false
+            return
+        end
+    end
+end
+
+local function rarity(name)
+    if type(name) ~= "string" or name == "" then return nil end
+    if S.cache[name] then return S.cache[name] end
+
+    local n = field(S.library, name)
+    if not n or tag(n) ~= 6 then return nil end
+
+    local fish = read("uintptr_t", n)
+    local rn = field(fish, "Rarity")
+    local value = rn and select(1, valueAt(rn))
+
+    if type(value) == "string" then
+        S.cache[name] = value
+        return value
+    end
+end
+
+local function generateBatch()
+    S.perfectSlots = {}
+    S.perfectTarget = rng:NextInteger(1, 3)
+
+    local positions = {}
+    for i = 1, 10 do positions[i] = i end
+
+    for i = 10, 2, -1 do
+        local j = rng:NextInteger(1, i)
+        positions[i], positions[j] = positions[j], positions[i]
+    end
+
+    for i = 1, S.perfectTarget do
+        S.perfectSlots[positions[i]] = true
+    end
+
+    S.batchPerfectConfirmed = 0
+    S.batchNormalConfirmed = 0
+end
+
+local function nextSlot()
+    return (S.eligibleCatches % 10) + 1
+end
+
+local function getStreak()
+    if S.streakObject and S.streakObject.Parent then
+        return S.streakObject
+    end
+
+    local root = workspace:FindFirstChild("PlayerStats")
+    local a = root and root:FindFirstChild(player.Name)
+    local b = a and a:FindFirstChild("T")
+    local c = b and b:FindFirstChild(player.Name)
+    local d = c and c:FindFirstChild("Stats")
+    local result = d and d:FindFirstChild("tracker_streak")
+
+    if result then S.streakObject = result end
+    return result
+end
+
+local function updateStreak()
+    local object = getStreak()
+    local current = object and object.Value
+
+    S.streakAvailable = type(current) == "number"
+    if not S.streakAvailable then return end
+
+    if S.streak and current < S.streak then
+        S.streakLimit = rng:NextInteger(C.StreakMin, C.StreakMax)
+    end
+
+    S.streak = current
+end
+
+local function newReel(ptr)
+    local data = {
+        ptr = ptr,
+        started = os.clock(),
+        fields = {},
+        phase = "",
+        resolved = false,
+        eligible = false,
+        committed = false,
+        activeSeen = false,
+        dipFinished = false,
+        readySince = nil,
+        dipSince = nil
+    }
+
+    for _, name in ipairs({
+        "fish",
+        "ready",
+        "active",
+        "isPaused",
+        "minBarSize",
+        "_active_modifiers"
+    }) do
+        data.fields[name] = field(ptr, name)
+    end
+
+    data.minimumNode = data.fields.minBarSize
+
+    local modsNode = data.fields._active_modifiers
+    local mods = modsNode
+        and tag(modsNode) == 6
+        and read("uintptr_t", modsNode)
+
+    local barNode = field(mods, "barSize")
+    local bar = barNode
+        and tag(barNode) == 6
+        and read("uintptr_t", barNode)
+
+    local addNode = field(bar, "add")
+    local add = addNode
+        and tag(addNode) == 6
+        and read("uintptr_t", addNode)
+
+    local slot = arraySlot(add, 1)
+
+    if pointer(slot) and tag(slot) == 3 then
+        data.slot = slot
+        data.originalModifier = read("double", slot)
+    end
+
+    if data.minimumNode and tag(data.minimumNode) == 3 then
+        data.originalMinimum = read("double", data.minimumNode)
+    end
+
+    local fishNode = data.fields.fish
+    local fish = fishNode
+        and tag(fishNode) == 6
+        and read("uintptr_t", fishNode)
+
+    local nameNode = field(fish, "Name")
+    data.name = nameNode and select(1, valueAt(nameNode))
+
+    return data
+end
+
+local function bool(data, name)
+    local node = data.fields[name]
+    if not node then return false end
+
+    local v, t = valueAt(node)
+    return t == 1 and v ~= nil and v ~= 0 and v ~= false
+end
+
+local function barIsCurrent(data)
+    if not data or not validActiveNode(S.activeNode) then
+        return false
+    end
+
+    if tag(S.activeNode) ~= 6
+        or read("uintptr_t", S.activeNode) ~= data.ptr then
+        return false
+    end
+
+    if field(data.ptr, "minBarSize") ~= data.minimumNode then
+        return false
+    end
+
+    local modsNode = field(data.ptr, "_active_modifiers")
+    local mods = modsNode
+        and tag(modsNode) == 6
+        and read("uintptr_t", modsNode)
+
+    local barNode = field(mods, "barSize")
+    local bar = barNode
+        and tag(barNode) == 6
+        and read("uintptr_t", barNode)
+
+    local addNode = field(bar, "add")
+    local add = addNode
+        and tag(addNode) == 6
+        and read("uintptr_t", addNode)
+
+    return arraySlot(add, 1) == data.slot
+        and data.slot ~= nil
+        and tag(data.slot) == 3
+        and tag(data.minimumNode) == 3
+end
+
+local function applyBar(data, mode)
+    if not barIsCurrent(data) then return end
+    if not data.slot or not data.minimumNode then return end
+
+    local modifier = mode == "BIG"
+        and data.originalModifier
+        or C.MinBar
+
+    local minimum = mode == "BIG"
+        and C.MaxBar
+        or data.originalMinimum
+
+    if type(modifier) ~= "number"
+        or type(minimum) ~= "number" then
+        return
+    end
+
+    local a, b
+
+    if mode == "BIG" then
+        a = write(data.minimumNode, minimum)
+        b = write(data.slot, modifier)
+    else
+        a = write(data.slot, modifier)
+        b = write(data.minimumNode, minimum)
+    end
+
+    if not a or not b then
+        if not data.writeWarning then
+            data.writeWarning = true
+        end
+    end
+
+    if data.phase ~= mode then
+        data.phase = mode
+    end
+end
+
+local function restoreBar(data)
+    if not barIsCurrent(data) then return end
+
+    if data.slot
+        and tag(data.slot) == 3
+        and type(data.originalModifier) == "number" then
+        write(data.slot, data.originalModifier)
+    end
+
+    if data.minimumNode
+        and tag(data.minimumNode) == 3
+        and type(data.originalMinimum) == "number" then
+        write(data.minimumNode, data.originalMinimum)
+    end
+end
+
+local function resolve(data)
+    if data.resolved then return end
+
+    if not data.name then
+        local fishNode = data.fields.fish
+        local fish = fishNode
+            and tag(fishNode) == 6
+            and read("uintptr_t", fishNode)
+
+        local nameNode = field(fish, "Name")
+        data.name = nameNode and select(1, valueAt(nameNode))
+    end
+
+    if not data.rarity
+        and (not data.nextRarityAt or os.clock() >= data.nextRarityAt) then
+        data.nextRarityAt = os.clock() + 0.30
+        data.rarity = rarity(data.name)
+    end
+
+    if not data.rarity
+        and os.clock() - data.started < C.IdentifyTimeout then
+        return
+    end
+
+    data.resolved = true
+    data.eligible = eligible[data.rarity] == true
+
+    local reached = S.streakAvailable
+        and S.streak ~= nil
+        and S.streak >= S.streakLimit
+
+    if not data.eligible then
+        data.decision = "normal"
+    elseif reached then
+        data.decision = "lose"
+    else
+        data.selectedSlot = nextSlot()
+        data.decision = S.perfectSlots[data.selectedSlot]
+            and "perfect"
+            or "normal"
+    end
+end
+
+local function confirm(data, reason)
+    if not data or data.committed then return end
+    data.committed = true
+
+    if data.decision == "lose" or not data.eligible then
+        return
+    end
+
+    local slot = nextSlot()
+    S.eligibleCatches = S.eligibleCatches + 1
+
+    if data.decision == "perfect" then
+        S.batchPerfectConfirmed = S.batchPerfectConfirmed + 1
+    else
+        S.batchNormalConfirmed = S.batchNormalConfirmed + 1
+    end
+
+    if slot == 10 then
+        S.batchNumber = S.batchNumber + 1
+        generateBatch()
+    end
+end
+
+local function finish(data, reason)
+    if not data then return end
+    if not data.resolved then resolve(data) end
+
+    if data.decision ~= "lose" then
+        confirm(data, reason)
+        S.lastCatchAt = os.clock()
+        S.nextCast = S.lastCatchAt + C.CatchDelay
+        S.castAttemptsSinceCatch = 0
+    end
+end
+
+local function endReel(reason, count)
+    local data = S.reel
+    if not data then return end
+
+    restoreBar(data)
+    S.reel = nil
+    S.lastFinished = data
+
+    if count and data.activeSeen then
+        finish(data, reason)
+        S.lastFinished = nil
+    end
+end
+
+local function activeReel()
+    if S.controller then
+        S.activeNode = field(S.controller, "ActiveReel")
+    end
+
+    if not validActiveNode(S.activeNode) then return nil end
+
+    local ptr, t = valueAt(S.activeNode)
+    if t == 6 then return ptr end
+end
+
+local function updateReel()
+    local ptr = activeReel()
+
+    if S.reel and S.reel.ptr ~= ptr then
+        endReel("ActiveReel changed", false)
+    end
+
+    if ptr and not S.reel then
+        S.reel = newReel(ptr)
+    end
+
+    local data = S.reel
+    if not data then return end
+
+    if not data.slot or data.originalMinimum == nil then
+        local fresh = newReel(ptr)
+
+        data.slot = fresh.slot
+        data.minimumNode = fresh.minimumNode
+        data.originalModifier = fresh.originalModifier
+        data.originalMinimum = fresh.originalMinimum
+    end
+
+    for _, name in ipairs({"fish", "ready", "active", "isPaused"}) do
+        data.fields[name] = field(data.ptr, name)
+    end
+
+    resolve(data)
+
+    local ready = bool(data, "ready")
+    local active = bool(data, "active")
+    local paused = bool(data, "isPaused")
+
+    if ready and active and not paused then
+        data.activeSeen = true
+    end
+
+    if not data.resolved or data.decision == "perfect" then
+        applyBar(data, "BIG")
+    elseif data.decision == "lose" then
+        applyBar(data, ready and active and not paused and "SMALL" or "BIG")
+    elseif not ready or not active or paused then
+        data.readySince, data.dipSince = nil, nil
+        applyBar(data, "BIG")
+    elseif data.dipFinished then
+        applyBar(data, "BIG")
+    else
+        if not data.readySince then
+            data.readySince = os.clock()
+        end
+
+        if os.clock() - data.readySince < C.NormalWait then
+            applyBar(data, "BIG")
+        else
+            if not data.dipSince then
+                data.dipSince = os.clock()
+            end
+
+            if os.clock() - data.dipSince < C.NormalDip then
+                applyBar(data, "SMALL")
+            else
+                data.dipFinished = true
+                applyBar(data, "BIG")
+            end
+        end
+    end
+end
+
+local function rod()
+    local function scan(container)
+        if not container then return end
+
+        for _, tool in ipairs(container:GetChildren()) do
+            if tool:IsA("Tool") then
+                local values = tool:FindFirstChild("values")
+                local state = values and values:FindFirstChild("state")
+                local casted = values and values:FindFirstChild("casted")
+
+                if state and casted then
+                    return tool, state.Value, casted.Value
+                end
+            end
+        end
+    end
+
+    local tool, state, casted = scan(player.Character)
+    if tool then return tool, state, casted, true end
+
+    local backpack = player:FindFirstChildOfClass("Backpack")
+    tool, state, casted = scan(backpack)
+
+    if tool then return tool, state, casted, false end
+end
+
+local function shake()
+    local root = gui:FindFirstChild("shakeui")
+    local safe = root and root:FindFirstChild("safezone")
+    local button = safe and safe:FindFirstChild("default")
+    if not button then return false end
+
+    if os.clock() - S.lastShake >= C.ShakeCooldown then
+        S.lastShake = os.clock()
+        S.enterHeld = true
+        keypress(0x0D)
+        task.wait(0.05)
+
+        if S.enterHeld then
+            keyrelease(0x0D)
+            S.enterHeld = false
+        end
+    end
+
+    return true
+end
+
+local function cast()
+    local camera = workspace.CurrentCamera
+    if not camera then return end
+
+    local v = camera.ViewportSize
+    local x = math.floor(v.X * 0.5)
+    local y = math.floor(v.Y * 0.75)
+
+    S.lastCast = os.clock()
+    S.castAttemptAt = S.lastCast
+    S.castAttemptsSinceCatch = S.castAttemptsSinceCatch + 1
+
+    mousemoveabs(x, y)
+    S.mouseHeld = true
+    mouse1press()
+    task.wait(C.CastHold)
+
+    if S.mouseHeld then
+        mouse1release()
+        S.mouseHeld = false
+    end
+end
+
+local function initialize()
+    if S.busy or S.initialized or not S.alive then return end
+
+    S.busy = true
+    S.lastError = nil
+    S.scanPhase = "Validating session cache"
+    status("INDEXING")
+
+    if validLibrary(cachedFishDictionary) then
+        S.library = cachedFishDictionary
+    end
+
+    if validActiveNode(cachedActiveNode) then
+        S.activeNode = cachedActiveNode
+    end
+
+    S.candidateControllers = {}
+
+    if type(cachedControllers) == "table" then
+        for _, p in ipairs(cachedControllers) do
+            if validControllerCandidate(p) then
+                S.candidateControllers[#S.candidateControllers + 1] = p
+            end
+        end
+    end
+
+    local haveReel = S.activeNode ~= nil
+        or #S.candidateControllers > 0
+
+    if not S.library or not haveReel then
+        S.scanPhase = "Scanning GC"
+
+        local entries = scanGCOnce(S.library == nil, not haveReel)
+
+        if entries and S.alive then
+            S.scanPhase = "Validating dictionary and controller"
+
+            if not S.library then
+                S.library = findLibrary(entries)
+            end
+
+            if not haveReel then
+                S.controller, S.activeNode = findController(entries)
+            end
+        end
+    end
+
+    if not S.alive then
+        S.busy = false
+        return
+    end
+
+    local activeVerified = validActiveNode(S.activeNode)
+
+    S.awaitingActiveReel = not activeVerified
+        and #S.candidateControllers > 0
+
+    S.initialized = S.library ~= nil
+        and (activeVerified or S.awaitingActiveReel)
+
+    S.busy = false
+
+    if S.initialized then
+        S.scanPhase = "Ready"
+        status("READY")
+    else
+        S.on = false
+
+        if not S.lastError then
+            S.lastError = not S.library
+                and "Fish dictionary not verified"
+                or "Reel controller not verified"
+        end
+
+        S.scanPhase = S.lastError
+        status("INIT FAILED")
+    end
+end
+
+function S.Rescan()
+    if S.busy or not S.alive then return end
+
+    S.on = false
+    if S.reel then endReel("rescan", false) end
+
+    S.initialized = false
+    S.library, S.activeNode, S.controller = nil, nil, nil
+    S.cache, S.candidateControllers = {}, {}
+    S.reel, S.lastFinished = nil, nil
+    S.awaitingActiveReel = false
+
+    cachedFishDictionary = nil
+    cachedActiveNode = nil
+    cachedControllers = nil
+
+    task.spawn(function()
+        local ok, err = pcall(initialize)
+
+        if not ok and S.alive then
+            S.busy, S.initialized = false, false
+            S.lastError = tostring(err)
+            status("INIT FAILED")
+        end
+    end)
+end
+
+function S.Toggle()
+    if not S.initialized or S.busy then
+        if not S.busy and S.status == "INIT FAILED" then
+            S.Rescan()
+        end
+
+        render()
+        return
+    end
+
+    S.on = not S.on
+    S.hasToggled = true
+
+    if S.on then
+        status("READY")
+    else
+        if S.reel then
+            endReel("manual OFF", false)
+        end
+        S.lastFinished = nil
+        status("OFF")
+    end
+
+    render()
+end
+
+local function trySetProperty(instance, property, value)
+    local ok, result = pcall(function()
+        local previous = instance[property]
+        instance[property] = value
+        return previous
+    end)
+
+    if ok then return true, result end
+    return false, nil
+end
+
+local function clearFreeze()
+    local root = S.freezeRoot
+    local character = S.freezeCharacter
+    local originals = S.freezeOriginals
+
+    S.freeze = false
+
+    for _, connection in ipairs(S.freezeConnections) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+
+    S.freezeConnections = {}
+    S.freezeCFrame = nil
+    S.freezePosition = nil
+    S.freezeCharacter = nil
+    S.freezeRoot = nil
+    S.freezeMode = nil
+    S.freezeVelocityMode = nil
+    S.freezeOrientation = nil
+    S.freezeOriginals = nil
+    S.freezeAnchored = nil
+    S.freezeLastStep = nil
+    S.freezeLastVelocity = nil
+
+    if originals then
+        if root and originals.Anchored ~= nil then
+            pcall(function()
+                root.Anchored = originals.Anchored
+            end)
+        end
+
+        local humanoid = character
+            and character:FindFirstChildOfClass("Humanoid")
+
+        if humanoid then
+            for _, property in ipairs({
+                "WalkSpeed",
+                "JumpPower",
+                "JumpHeight",
+                "AutoRotate"
+            }) do
+                local value = originals[property]
+
+                if value ~= nil then
+                    pcall(function()
+                        humanoid[property] = value
+                    end)
+                end
+            end
+        end
+    end
+
+    render()
+end
+
+local function applyFreezePosition()
+    local root = S.freezeRoot
+    if not root then return false end
+
+    if S.freezeMode == "CFrame" and S.freezeCFrame then
+        local ok = pcall(function()
+            root.CFrame = S.freezeCFrame
+        end)
+
+        if ok then return true end
+
+        S.freezeMode = "Position"
+        render()
+    end
+
+    if S.freezeMode == "Position" then
+        local ok = pcall(function()
+            root.Position = S.freezePosition
+        end)
+
+        if ok and S.freezeOrientation then
+            pcall(function()
+                root.Orientation = S.freezeOrientation
+            end)
+        end
+
+        return ok
+    end
+
+    return false
+end
+
+local function freezeStep()
+    if not S.alive or not S.freeze then return end
+
+    local now = os.clock()
+
+    if S.freezeLastStep and now - S.freezeLastStep < 0.20 then
+        return
+    end
+
+    S.freezeLastStep = now
+
+    if player.Character ~= S.freezeCharacter then
+        clearFreeze()
+        return
+    end
+
+    local root = S.freezeRoot
+    local target = S.freezePosition
+
+    if not root or not target then
+        clearFreeze()
+        return
+    end
+
+    local humanoid = S.freezeCharacter
+        and S.freezeCharacter:FindFirstChildOfClass("Humanoid")
+
+    if not humanoid or humanoid.Health <= 0 then
+        clearFreeze()
+        return
+    end
+
+    local ok, current = pcall(function()
+        return root.Position
+    end)
+
+    if not ok or not current then
+        clearFreeze()
+        return
+    end
+
+    local dx = current.X - target.X
+    local dy = current.Y - target.Y
+    local dz = current.Z - target.Z
+
+    if dx * dx + dy * dy + dz * dz <= 0.01 then
+        return
+    end
+
+    if not applyFreezePosition() then
+        clearFreeze()
+    end
+end
+
+function S.ToggleFreeze()
+    if S.freeze then
+        clearFreeze()
+        return
+    end
+
+    local character = player.Character
+    local root = character
+        and character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character
+        and character:FindFirstChildOfClass("Humanoid")
+
+    if not root or not humanoid or humanoid.Health <= 0 then
+        return
+    end
+
+    local okPos, position = pcall(function()
+        return root.Position
+    end)
+
+    local okCF, cf = pcall(function()
+        return root.CFrame
+    end)
+
+    if not okPos and not okCF then return end
+
+    local targetPosition = okPos and position or cf.Position
+    local mode
+
+    if okCF and cf then
+        mode = "CFrame"
+    elseif okPos then
+        mode = "Position"
+    end
+
+    if not mode then return end
+
+    local orientation
+
+    if mode == "Position" then
+        local okOri, ori = pcall(function()
+            return root.Orientation
+        end)
+
+        if okOri then orientation = ori end
+    end
+
+    local originals = {}
+    local anchorOk, oldAnchor = trySetProperty(root, "Anchored", true)
+
+    if anchorOk then
+        originals.Anchored = oldAnchor
+    end
+
+    local anchored = false
+
+    if anchorOk then
+        local ok, value = pcall(function()
+            return root.Anchored
+        end)
+
+        anchored = ok and value == true
+    end
+
+    for _, item in ipairs({
+        {"WalkSpeed", 0},
+        {"JumpPower", 0},
+        {"JumpHeight", 0},
+        {"AutoRotate", false}
+    }) do
+        local property, value = item[1], item[2]
+        local ok, oldValue = trySetProperty(humanoid, property, value)
+
+        if ok then
+            originals[property] = oldValue
+        end
+    end
+
+    S.freezePosition = targetPosition
+    S.freezeCFrame = okCF and cf or nil
+    S.freezeOrientation = orientation
+    S.freezeCharacter = character
+    S.freezeRoot = root
+    S.freezeOriginals = originals
+    S.freezeMode = mode
+    S.freezeAnchored = anchored
+    S.freezeVelocityMode = nil
+    S.freezeLastStep = nil
+    S.freezeLastVelocity = nil
+    S.freeze = true
+
+    S.freezeConnections[#S.freezeConnections + 1] =
+        RunService.Heartbeat:Connect(freezeStep)
+
+    render()
+end
+
+function S.ExportProgress()
+    local slots = {}
+
+    for i = 1, 10 do
+        slots[i] = S.perfectSlots[i] == true
+    end
+
+    return {
+        eligibleCatches = S.eligibleCatches,
+        perfectSlots = slots,
+        perfectTarget = S.perfectTarget,
+        batchNumber = S.batchNumber,
+        batchPerfectConfirmed = S.batchPerfectConfirmed,
+        batchNormalConfirmed = S.batchNormalConfirmed,
+        streakLimit = S.streakLimit,
+        lastStreak = S.streak
+    }
+end
+
+local function releaseInputs()
+    if S.mouseHeld then
+        pcall(mouse1release)
+        S.mouseHeld = false
+    end
+
+    if S.enterHeld then
+        pcall(keyrelease, 0x0D)
+        S.enterHeld = false
+    end
+end
+
+function S.Unload()
+    if not S.alive then return end
+    if S.reel then endReel("unload", false) end
+
+    releaseInputs()
+    clearFreeze()
+
+    for _, connection in ipairs(S.freezeConnections) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+
+    S.freezeConnections = {}
+    S.alive, S.on = false, false
+
+    for _, item in ipairs(S.drawings) do
+        pcall(function()
+            item:Remove()
+        end)
+    end
+
+    if env.__ReelSession == S then
+        env.__ReelSession = nil
+    end
+end
+
+if type(saved) == "table" then
+    S.eligibleCatches = saved.eligibleCatches or 0
+    S.perfectSlots = saved.perfectSlots or {}
+    S.perfectTarget = saved.perfectTarget or 0
+    S.batchNumber = saved.batchNumber or 1
+    S.batchPerfectConfirmed = saved.batchPerfectConfirmed or 0
+    S.batchNormalConfirmed = saved.batchNormalConfirmed or 0
+    S.streakLimit = saved.streakLimit or S.streakLimit
+    S.streak = saved.lastStreak
+end
+
+if S.perfectTarget == 0 then
+    generateBatch()
+end
+
+local unload = S.Unload
+
+function S.Unload()
+    env.__ReelProgress = S.ExportProgress()
+    unload()
+end
+
+render()
+
+task.spawn(function()
+    local ok, err = pcall(initialize)
+
+    if not ok and S.alive then
+        S.busy = false
+        S.initialized = false
+        S.lastError = tostring(err)
+        S.scanPhase = "Initialization error"
+        status("INIT FAILED")
+    end
+end)
+
+task.spawn(function()
+    while S.alive do
+        local active = isrbxactive()
+        local pressed = active and iskeypressed(C.Key)
+
+        if pressed and not S.keyHeld then
+            S.Toggle()
+        end
+
+        S.keyHeld = pressed
+
+        local freezePressed = active and iskeypressed(C.FreezeKey)
+
+        if freezePressed and not S.freezeHeld then
+            S.ToggleFreeze()
+        end
+
+        S.freezeHeld = freezePressed
+
+        if not S.nextUiRefresh or os.clock() >= S.nextUiRefresh then
+            S.nextUiRefresh = os.clock() + 0.5
+            render()
+        end
+
+        task.wait(0.07)
+    end
+end)
+
+task.spawn(function()
+    while S.alive do
+        if S.on and S.initialized then
+            local ok, err = pcall(function()
+                updateStreak()
+
+                local tool, state, casted, equipped = rod()
+
+                if not tool then
+                    status("NO ROD")
+                    return
+                end
+
+                if not equipped then
+                    status("EQUIPPING")
+
+                    local character = player.Character
+                    local humanoid = character
+                        and character:FindFirstChildOfClass("Humanoid")
+
+                    if humanoid then
+                        humanoid:EquipTool(tool)
+                    end
+
+                    return
+                end
+
+                local previousState = S.lastRodState
+
+                if state ~= S.lastRodState then
+                    if state >= 4 and state <= 6 and S.castAttemptAt then
+                        S.castAttemptAt = nil
+                    end
+
+                    S.lastRodState = state
+                end
+
+                if state == 6 or state == 7 or state == 8 then
+                    resolveActiveOnReel()
+                end
+
+                if state == 7 or state == 8 or S.reel then
+                    S.castAttemptAt = nil
+                    updateReel()
+                end
+
+                if state == 9 then
+                    if S.awaitingActiveReel then
+                        S.on = false
+                        S.initialized = false
+                        S.awaitingActiveReel = false
+                        S.hasToggled = true
+                        status("INIT FAILED")
+                        return
+                    end
+
+                    if previousState ~= 9 then
+                        if S.reel then
+                            endReel("rod state 9", false)
+                        end
+
+                        if S.lastFinished then
+                            finish(S.lastFinished, "rod state 9")
+                            S.lastFinished = nil
+                        end
+
+                        if S.nextCast <= os.clock() then
+                            S.lastCatchAt = os.clock()
+                            S.nextCast = S.lastCatchAt + C.CatchDelay
+                            S.castAttemptsSinceCatch = 0
+                        end
+                    end
+
+                    status("CATCH")
+                    return
+                end
+
+                if os.clock() < S.nextCast then
+                    status("CATCH DELAY")
+                    return
+                end
+
+                if state == 6 and shake() then
+                    status("SHAKE")
+                    return
+                end
+
+                if state == 7 or state == 8 then
+                    status("REEL " .. string.upper(
+                        tostring(S.reel and S.reel.decision or "NOT FOUND")
+                    ))
+                    return
+                end
+
+                if state == 3
+                    and casted
+                    and S.castAttemptAt
+                    and os.clock() - S.castAttemptAt > C.CastTimeout then
+                    S.mouseHeld = true
+                    mouse1press()
+                    task.wait(0.06)
+
+                    if S.mouseHeld then
+                        mouse1release()
+                        S.mouseHeld = false
+                    end
+
+                    S.castAttemptAt = nil
+                    S.lastCast = -100
+                    return
+                end
+
+                if state == 3 and not casted then
+                    if S.reel then
+                        endReel("rod idle", false)
+                    end
+
+                    if S.lastFinished then
+                        S.lastFinished = nil
+                    end
+
+                    if os.clock() < S.nextCast then
+                        status("CATCH DELAY")
+                        return
+                    end
+
+                    if os.clock() - S.lastCast >= C.CastCooldown then
+                        status("CAST")
+                        cast()
+                    else
+                        status("CAST RETRY WAIT")
+                    end
+
+                    return
+                end
+
+                status("WAITING FISH")
+            end)
+
+            if not ok then
+                S.lastError = tostring(err)
+                releaseInputs()
+                S.on = false
+                S.hasToggled = true
+
+                if S.reel then
+                    pcall(endReel, "worker error", false)
+                end
+
+                status("ERROR")
+            end
+        end
+
+        task.wait(C.Tick)
+    end
+end)
