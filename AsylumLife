@@ -1,0 +1,1800 @@
+wait(2)
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+
+-- Configuration
+
+local PATH_TARGET = Vector3.new(75.456, 249.500, -415.115)
+
+local CHECKPOINTS = {
+    Vector3.new(58.532, 251.500, -414.427),
+    Vector3.new(57.291, 251.500, -399.473),
+    Vector3.new(156.919, 269.500, -397.511),
+    Vector3.new(157.676, 269.500, -412.321),
+    Vector3.new(58.578, 287.500, -412.473),
+    Vector3.new(43.247, 287.500, -418.083),
+    Vector3.new(-74.880, 287.500, -417.810),
+    Vector3.new(-76.714, 287.500, -386.036),
+    Vector3.new(-76.879, 518.015, -378.652),
+    Vector3.new(-77.041, 518.000, -332.576),
+    Vector3.new(-13.564, 518.000, -307.429),
+    Vector3.new(-13.931, 517.980, -94.937),
+    Vector3.new(-10.415, 517.480, 437.531)
+}
+
+local FINAL_TARGET = Vector3.new(-1.361, 517.480, 469.321)
+
+local GOOD_SPAWN_Y = 251.500
+
+local CHECKPOINT_DISTANCE = 2.5
+local PATH_TARGET_DISTANCE = 2.0
+
+local WALK_UPDATE_INTERVAL = 0.03
+local WALK_STALL_TIME = 1.0
+local WALK_MIN_PROGRESS = 0.5
+local WALK_TP_THRESHOLD = 20
+
+local MAX_RECOVERY_HEIGHT_DIFFERENCE = 5
+
+local TWEEN_SPEED = 35
+local MAX_DEVIATION = 20
+
+local TWEEN_STALL_TIME = 1.0
+local TWEEN_MIN_MOVEMENT = 0.5
+local TWEEN_STALL_GRACE = 0.75
+
+local RETRY_INTERVAL = 1.0
+
+local CLEAR_CONFIRM_TIME = 0.75
+local CLEAR_CHECK_INTERVAL = 0.05
+
+local SUCCESS_DELAY = 15
+
+local RESET_RESPONSE_TIMEOUT = 3.0
+local RESET_RETRY_INTERVAL = 1.0
+
+local MAX_LOG_ENTRIES = 50
+
+local VK_W = 0x57
+local VK_A = 0x41
+local VK_S = 0x53
+local VK_D = 0x44
+
+local VK_ESCAPE = 0x1B
+local VK_R = 0x52
+local VK_L = 0x4C
+local VK_ENTER = 0x0D
+
+local enabled = true
+
+-- Routes
+
+local routes = {
+    {
+        spawn = Vector3.new(238.906, 251.500, -550.370),
+        points = {
+            Vector3.new(221.028, 251.500, -551.557),
+            Vector3.new(194.130, 251.500, -544.386),
+            Vector3.new(180.359, 251.500, -515.308),
+            Vector3.new(127.331, 249.500, -478.124),
+            Vector3.new(105.503, 249.500, -468.303),
+            Vector3.new(86.061, 249.500, -452.619),
+            PATH_TARGET
+        }
+    },
+    {
+        spawn = Vector3.new(239.804, 251.500, -519.539),
+        points = {
+            Vector3.new(227.866, 251.500, -519.327),
+            Vector3.new(199.273, 251.500, -477.557),
+            Vector3.new(111.627, 249.500, -474.832),
+            Vector3.new(91.142, 249.500, -454.179),
+            Vector3.new(82.949, 249.500, -449.236),
+            PATH_TARGET
+        }
+    },
+    {
+        spawn = Vector3.new(239.735, 251.500, -581.897),
+        points = {
+            Vector3.new(228.491, 251.500, -584.436),
+            Vector3.new(217.299, 251.500, -502.754),
+            Vector3.new(176.160, 251.500, -474.298),
+            Vector3.new(111.238, 249.500, -474.294),
+            Vector3.new(92.971, 249.500, -456.832),
+            Vector3.new(85.019, 249.500, -454.030),
+            PATH_TARGET
+        }
+    },
+    {
+        spawn = Vector3.new(240.763, 251.500, -487.174),
+        points = {
+            Vector3.new(228.928, 251.500, -487.877),
+            Vector3.new(181.427, 251.500, -478.552),
+            Vector3.new(115.461, 249.500, -475.714),
+            Vector3.new(102.760, 249.500, -464.241),
+            Vector3.new(84.217, 249.500, -452.777),
+            PATH_TARGET
+        }
+    },
+    {
+        spawn = Vector3.new(240.995, 251.500, -615.220),
+        points = {
+            Vector3.new(229.400, 251.500, -615.953),
+            Vector3.new(225.487, 251.500, -595.731),
+            Vector3.new(224.982, 251.500, -473.903),
+            Vector3.new(111.206, 249.500, -473.335),
+            Vector3.new(95.294, 249.500, -457.384),
+            Vector3.new(83.612, 249.500, -454.335),
+            PATH_TARGET
+        }
+    },
+    {
+        spawn = Vector3.new(208.418, 251.500, -633.304),
+        points = {
+            Vector3.new(206.252, 251.500, -623.302),
+            Vector3.new(206.091, 251.500, -613.903),
+            Vector3.new(198.497, 251.500, -601.309),
+            Vector3.new(183.909, 251.500, -515.455),
+            Vector3.new(169.723, 251.500, -510.485),
+            Vector3.new(136.482, 249.500, -479.062),
+            Vector3.new(107.688, 249.500, -470.887),
+            Vector3.new(97.342, 249.500, -458.541),
+            Vector3.new(85.134, 249.500, -454.936),
+            PATH_TARGET
+        }
+    }
+}
+
+local ROUTE_POINTS = {
+    {position = PATH_TARGET, distance = 40},
+    {position = CHECKPOINTS[1], distance = 40},
+    {position = CHECKPOINTS[2], distance = 40},
+    {position = CHECKPOINTS[3], distance = 40},
+    {position = CHECKPOINTS[4], distance = 40},
+    {position = CHECKPOINTS[5], distance = 40},
+    {position = CHECKPOINTS[6], distance = 40},
+    {position = CHECKPOINTS[7], distance = 40},
+    {position = CHECKPOINTS[8], distance = 40},
+    {position = CHECKPOINTS[9], distance = 70},
+    {position = CHECKPOINTS[10], distance = 70},
+    {position = CHECKPOINTS[11], distance = 70},
+    {position = CHECKPOINTS[12], distance = 70},
+    {position = CHECKPOINTS[13], distance = 70},
+    {position = FINAL_TARGET, distance = 70}
+}
+
+-- Runtime
+
+local character = nil
+local root = nil
+local humanoid = nil
+local camera = Workspace.CurrentCamera
+
+local noclipConnection = nil
+local originalCollision = {}
+local keyStates = {}
+
+-- Log
+
+local logMessages = {}
+local logDrawings = {}
+
+local LOG_WIDTH = 430
+local LOG_PADDING = 11
+local LOG_LINE_HEIGHT = 18
+local LOG_VISIBLE_LINES = 12
+local LOG_HEIGHT = 36 + LOG_VISIBLE_LINES * LOG_LINE_HEIGHT
+local LOG_MARGIN_X = 12
+local LOG_MARGIN_BOTTOM = 12
+
+local logBackground = Drawing.new("Square")
+logBackground.Filled = true
+logBackground.Color = Color3.fromRGB(18, 18, 20)
+logBackground.Transparency = 0.82
+logBackground.Size = Vector2.new(LOG_WIDTH, LOG_HEIGHT)
+logBackground.Visible = true
+logBackground.ZIndex = 50
+
+local logTitle = Drawing.new("Text")
+logTitle.Text = "Route Log"
+logTitle.Color = Color3.fromRGB(235, 235, 235)
+logTitle.Size = 16
+logTitle.Outline = true
+logTitle.Center = false
+logTitle.Visible = true
+logTitle.ZIndex = 51
+
+pcall(function()
+    logTitle.Font = Drawing.Fonts.SystemBold
+end)
+
+for i = 1, LOG_VISIBLE_LINES do
+    local text = Drawing.new("Text")
+    text.Text = ""
+    text.Color = Color3.fromRGB(215, 215, 215)
+    text.Size = 14
+    text.Outline = true
+    text.Center = false
+    text.Visible = true
+    text.ZIndex = 51
+
+    pcall(function()
+        text.Font = Drawing.Fonts.Monospace
+    end)
+
+    logDrawings[i] = text
+end
+
+local function updateLogPosition()
+    camera = Workspace.CurrentCamera
+
+    if not camera then
+        return
+    end
+
+    local viewport = camera.ViewportSize
+
+    if not viewport or viewport.Y <= 0 then
+        return
+    end
+
+    local x = LOG_MARGIN_X
+    local y =
+        viewport.Y
+        - LOG_HEIGHT
+        - LOG_MARGIN_BOTTOM
+
+    if y < 0 then
+        y = 0
+    end
+
+    logBackground.Position =
+        Vector2.new(x, y)
+
+    logTitle.Position =
+        Vector2.new(
+            x + LOG_PADDING,
+            y + 8
+        )
+
+    for i = 1, LOG_VISIBLE_LINES do
+        logDrawings[i].Position =
+            Vector2.new(
+                x + LOG_PADDING,
+                y + 32
+                    + ((i - 1) * LOG_LINE_HEIGHT)
+            )
+    end
+end
+
+local function refreshLog()
+    local count = #logMessages
+
+    local first =
+        math.max(
+            1,
+            count - LOG_VISIBLE_LINES + 1
+        )
+
+    for i = 1, LOG_VISIBLE_LINES do
+        local messageIndex =
+            first + i - 1
+
+        if messageIndex <= count then
+            logDrawings[i].Text =
+                logMessages[messageIndex]
+        else
+            logDrawings[i].Text = ""
+        end
+    end
+end
+
+local function log(message)
+    logMessages[#logMessages + 1] =
+        tostring(message)
+
+    while #logMessages > MAX_LOG_ENTRIES do
+        table.remove(logMessages, 1)
+    end
+
+    refreshLog()
+    updateLogPosition()
+end
+
+updateLogPosition()
+
+local logPositionConnection =
+    RunService.Heartbeat:Connect(function()
+        updateLogPosition()
+    end)
+
+-- Input
+
+local function setKey(key, down)
+    if keyStates[key] == down then
+        return
+    end
+
+    keyStates[key] = down
+
+    if down then
+        keypress(key)
+    else
+        keyrelease(key)
+    end
+end
+
+local function releaseAll()
+    setKey(VK_W, false)
+    setKey(VK_A, false)
+    setKey(VK_S, false)
+    setKey(VK_D, false)
+end
+
+local function tapKey(key)
+    keypress(key)
+    wait(0.05)
+    keyrelease(key)
+end
+
+-- Helpers
+
+local function horizontalDistance(a, b)
+    local dx = a.X - b.X
+    local dz = a.Z - b.Z
+
+    return math.sqrt(dx * dx + dz * dz)
+end
+
+local function normalize2D(x, z)
+    local magnitude =
+        math.sqrt(x * x + z * z)
+
+    if magnitude <= 0.0001 then
+        return 0, 0
+    end
+
+    return x / magnitude, z / magnitude
+end
+
+local function alive()
+    return character
+        and root
+        and humanoid
+        and humanoid.Health > 0
+        and player.Character == character
+end
+
+local function zeroVelocity()
+    if root then
+        pcall(function()
+            root.AssemblyLinearVelocity =
+                Vector3.new(0, 0, 0)
+        end)
+    end
+end
+
+-- Character
+
+local function acquireCharacter()
+    while enabled do
+        local currentCharacter =
+            player.Character
+
+        if currentCharacter then
+            local currentRoot =
+                currentCharacter:FindFirstChild(
+                    "HumanoidRootPart"
+                )
+
+            local currentHumanoid =
+                currentCharacter:FindFirstChild(
+                    "Humanoid"
+                )
+
+            if currentRoot
+                and currentHumanoid
+                and currentHumanoid.Health > 0 then
+
+                character = currentCharacter
+                root = currentRoot
+                humanoid = currentHumanoid
+                camera = Workspace.CurrentCamera
+
+                return true
+            end
+        end
+
+        wait(0.1)
+    end
+
+    return false
+end
+
+-- Noclip
+
+local function disableNoclip()
+    if noclipConnection then
+        noclipConnection:Disconnect()
+        noclipConnection = nil
+    end
+
+    for part, oldState in pairs(originalCollision) do
+        pcall(function()
+            part.CanCollide = oldState
+        end)
+    end
+
+    originalCollision = {}
+end
+
+local function applyNoclip()
+    if not character then
+        return
+    end
+
+    for _, object in ipairs(character:GetChildren()) do
+        local success, currentState =
+            pcall(function()
+                return object.CanCollide
+            end)
+
+        if success and currentState ~= nil then
+            if originalCollision[object] == nil then
+                originalCollision[object] =
+                    currentState
+            end
+
+            pcall(function()
+                object.CanCollide = false
+            end)
+        end
+    end
+end
+
+local function enableNoclip()
+    if noclipConnection then
+        return
+    end
+
+    applyNoclip()
+
+    noclipConnection =
+        RunService.Heartbeat:Connect(function()
+            if character
+                and player.Character == character then
+
+                applyNoclip()
+            end
+        end)
+end
+
+local function cleanupAttempt()
+    releaseAll()
+    disableNoclip()
+end
+
+-- Spawn normalization
+
+local function forceGoodSpawnHeight()
+    if not alive() then
+        return false
+    end
+
+    enableNoclip()
+
+    local position = root.Position
+
+    zeroVelocity()
+
+    root.CFrame =
+        CFrame.new(
+            position.X,
+            GOOD_SPAWN_Y,
+            position.Z
+        )
+
+    zeroVelocity()
+
+    wait(0.15)
+
+    if not alive() then
+        return false
+    end
+
+    -- Apply once more in case physics changed Y
+    -- during the first frame after correction.
+    position = root.Position
+
+    if math.abs(position.Y - GOOD_SPAWN_Y) > 0.5 then
+        zeroVelocity()
+
+        root.CFrame =
+            CFrame.new(
+                position.X,
+                GOOD_SPAWN_Y,
+                position.Z
+            )
+
+        zeroVelocity()
+
+        wait(0.1)
+    end
+
+    return alive()
+end
+
+-- Player safety
+
+local function getLivingPlayerData(otherPlayer)
+    if otherPlayer == player then
+        return nil
+    end
+
+    local otherCharacter =
+        otherPlayer.Character
+
+    if not otherCharacter then
+        return nil
+    end
+
+    local otherHumanoid =
+        otherCharacter:FindFirstChild("Humanoid")
+
+    if not otherHumanoid
+        or otherHumanoid.Health <= 0 then
+
+        return nil
+    end
+
+    return {
+        player = otherPlayer,
+        root = otherCharacter:FindFirstChild(
+            "HumanoidRootPart"
+        )
+    }
+end
+
+local function distanceToSegment(position, a, b)
+    local segment = b - a
+    local lengthSquared =
+        segment:Dot(segment)
+
+    if lengthSquared <= 0.0001 then
+        return (position - a).Magnitude
+    end
+
+    local alpha =
+        math.clamp(
+            (position - a):Dot(segment)
+                / lengthSquared,
+            0,
+            1
+        )
+
+    local closestPoint =
+        a + segment * alpha
+
+    return (position - closestPoint).Magnitude
+end
+
+local function routeClear()
+    for _, otherPlayer in ipairs(Players:GetPlayers()) do
+        local data =
+            getLivingPlayerData(otherPlayer)
+
+        if data then
+            if not data.root then
+                return false,
+                    otherPlayer.Name,
+                    "no root"
+            end
+
+            local position =
+                data.root.Position
+
+            for index = 1, #ROUTE_POINTS - 1 do
+                local currentPoint =
+                    ROUTE_POINTS[index]
+
+                local nextPoint =
+                    ROUTE_POINTS[index + 1]
+
+                local radius =
+                    math.max(
+                        currentPoint.distance,
+                        nextPoint.distance
+                    )
+
+                local distance =
+                    distanceToSegment(
+                        position,
+                        currentPoint.position,
+                        nextPoint.position
+                    )
+
+                if distance <= radius then
+                    return false,
+                        otherPlayer.Name,
+                        "segment "
+                            .. tostring(index)
+                end
+            end
+        end
+    end
+
+    return true
+end
+
+local function waitForRouteClear()
+    local lastBlocker = nil
+    local lastReason = nil
+    local confirming = false
+
+    while enabled do
+        if not alive() then
+            return false
+        end
+
+        local clear, blocker, reason =
+            routeClear()
+
+        if clear then
+            if not confirming then
+                log("Route clear - confirming")
+                confirming = true
+            end
+
+            local start = os.clock()
+            local confirmed = true
+
+            while os.clock() - start
+                < CLEAR_CONFIRM_TIME do
+
+                if not alive() then
+                    return false
+                end
+
+                local stillClear,
+                    newBlocker,
+                    newReason =
+                    routeClear()
+
+                if not stillClear then
+                    confirmed = false
+                    confirming = false
+
+                    if newBlocker ~= lastBlocker
+                        or newReason ~= lastReason then
+
+                        log(
+                            "Blocked by "
+                            .. tostring(newBlocker)
+                            .. " ("
+                            .. tostring(newReason)
+                            .. ")"
+                        )
+
+                        lastBlocker =
+                            newBlocker
+
+                        lastReason =
+                            newReason
+                    end
+
+                    break
+                end
+
+                wait(CLEAR_CHECK_INTERVAL)
+            end
+
+            if confirmed then
+                local finalClear =
+                    routeClear()
+
+                if finalClear then
+                    log("Route clear")
+                    return true
+                end
+            end
+        else
+            confirming = false
+
+            if blocker ~= lastBlocker
+                or reason ~= lastReason then
+
+                log(
+                    "Blocked by "
+                    .. tostring(blocker)
+                    .. " ("
+                    .. tostring(reason)
+                    .. ")"
+                )
+
+                lastBlocker = blocker
+                lastReason = reason
+            end
+        end
+
+        wait(CLEAR_CHECK_INTERVAL)
+    end
+
+    return false
+end
+
+-- Route selection
+
+local function getNearestRoute()
+    if not root then
+        return nil
+    end
+
+    local bestRoute = nil
+    local bestDistance = math.huge
+
+    for _, route in ipairs(routes) do
+        local distance =
+            horizontalDistance(
+                root.Position,
+                route.spawn
+            )
+
+        if distance < bestDistance then
+            bestDistance = distance
+            bestRoute = route
+        end
+    end
+
+    return bestRoute
+end
+
+-- Walking
+
+local function moveWorldDirection(dx, dz)
+    camera =
+        Workspace.CurrentCamera
+
+    if not camera then
+        releaseAll()
+        return
+    end
+
+    dx, dz =
+        normalize2D(dx, dz)
+
+    local _, _, _,
+        r00, r01, r02,
+        r10, r11, r12,
+        r20, r21, r22 =
+        camera.CFrame:GetComponents()
+
+    local forwardX = -r02
+    local forwardZ = -r22
+
+    local rightX = r00
+    local rightZ = r20
+
+    local forwardAmount =
+        dx * forwardX + dz * forwardZ
+
+    local rightAmount =
+        dx * rightX + dz * rightZ
+
+    local threshold = 0.22
+
+    setKey(VK_W, forwardAmount > threshold)
+    setKey(VK_S, forwardAmount < -threshold)
+    setKey(VK_D, rightAmount > threshold)
+    setKey(VK_A, rightAmount < -threshold)
+end
+
+local function getNearestWalkingPoint(route)
+    if not root then
+        return nil, nil
+    end
+
+    local bestIndex = nil
+    local bestPoint = nil
+    local bestDistance = math.huge
+
+    for index, point in ipairs(route.points) do
+        local distance =
+            horizontalDistance(
+                root.Position,
+                point
+            )
+
+        if distance < bestDistance then
+            bestDistance = distance
+            bestIndex = index
+            bestPoint = point
+        end
+    end
+
+    return bestIndex, bestPoint
+end
+
+local function classifyWalkingRecovery(route)
+    local index, point =
+        getNearestWalkingPoint(route)
+
+    if not index or not point then
+        return nil, "reset"
+    end
+
+    local heightDifference =
+        math.abs(
+            root.Position.Y - point.Y
+        )
+
+    if heightDifference
+        > MAX_RECOVERY_HEIGHT_DIFFERENCE then
+
+        releaseAll()
+        zeroVelocity()
+
+        log(
+            string.format(
+                "Invalid walking height %.1f - resetting",
+                heightDifference
+            )
+        )
+
+        return nil, "reset"
+    end
+
+    return index, "walk"
+end
+
+local function walkTo(
+    target,
+    requiredDistance,
+    route
+)
+    while enabled do
+        if not alive() then
+            releaseAll()
+            return false, "dead"
+        end
+
+        local previousPosition =
+            root.Position
+
+        local lastProgressPosition =
+            root.Position
+
+        local lastProgressTime =
+            os.clock()
+
+        while enabled and alive() do
+            local currentPosition =
+                root.Position
+
+            local instantMovement =
+                (
+                    currentPosition
+                    - previousPosition
+                ).Magnitude
+
+            if instantMovement > WALK_TP_THRESHOLD then
+                releaseAll()
+
+                local recoveryIndex,
+                    recoveryReason =
+                    classifyWalkingRecovery(route)
+
+                if recoveryReason == "walk"
+                    and recoveryIndex then
+
+                    log(
+                        "Reposition - path point "
+                        .. tostring(recoveryIndex)
+                    )
+
+                    return false,
+                        "recover",
+                        recoveryIndex
+                end
+
+                return false, "reset"
+            end
+
+            previousPosition =
+                currentPosition
+
+            local distance =
+                horizontalDistance(
+                    currentPosition,
+                    target
+                )
+
+            if distance <= requiredDistance then
+                releaseAll()
+                return true
+            end
+
+            local progress =
+                horizontalDistance(
+                    currentPosition,
+                    lastProgressPosition
+                )
+
+            if progress >= WALK_MIN_PROGRESS then
+                lastProgressPosition =
+                    currentPosition
+
+                lastProgressTime =
+                    os.clock()
+            end
+
+            if os.clock() - lastProgressTime
+                >= WALK_STALL_TIME then
+
+                releaseAll()
+                log("Movement stopped - retrying")
+
+                wait(RETRY_INTERVAL)
+                break
+            end
+
+            local dx =
+                target.X - currentPosition.X
+
+            local dz =
+                target.Z - currentPosition.Z
+
+            moveWorldDirection(dx, dz)
+
+            wait(WALK_UPDATE_INTERVAL)
+        end
+
+        releaseAll()
+
+        if not alive() then
+            return false, "dead"
+        end
+    end
+
+    return false, "disabled"
+end
+
+local function walkRoute(route, startIndex)
+    local index =
+        startIndex or 1
+
+    while enabled
+        and index <= #route.points do
+
+        if not alive() then
+            return false, "dead"
+        end
+
+        local target =
+            route.points[index]
+
+        local requiredDistance =
+            CHECKPOINT_DISTANCE
+
+        if index == #route.points then
+            requiredDistance =
+                PATH_TARGET_DISTANCE
+        end
+
+        local success,
+            reason,
+            recoveryIndex =
+            walkTo(
+                target,
+                requiredDistance,
+                route
+            )
+
+        if success then
+            index = index + 1
+
+        elseif reason == "recover"
+            and recoveryIndex then
+
+            index = recoveryIndex
+
+        else
+            return false, reason
+        end
+    end
+
+    releaseAll()
+
+    return true
+end
+
+-- Tween recovery
+
+local function getNearestTweenCheckpoint()
+    if not root then
+        return nil, nil, math.huge
+    end
+
+    local bestIndex = nil
+    local bestPoint = nil
+    local bestDistance = math.huge
+
+    for index, point in ipairs(CHECKPOINTS) do
+        local heightDifference =
+            math.abs(
+                root.Position.Y - point.Y
+            )
+
+        if heightDifference
+            <= MAX_RECOVERY_HEIGHT_DIFFERENCE then
+
+            local distance =
+                horizontalDistance(
+                    root.Position,
+                    point
+                )
+
+            if distance < bestDistance then
+                bestDistance = distance
+                bestIndex = index
+                bestPoint = point
+            end
+        end
+    end
+
+    local finalHeightDifference =
+        math.abs(
+            root.Position.Y
+            - FINAL_TARGET.Y
+        )
+
+    if finalHeightDifference
+        <= MAX_RECOVERY_HEIGHT_DIFFERENCE then
+
+        local finalDistance =
+            horizontalDistance(
+                root.Position,
+                FINAL_TARGET
+            )
+
+        if finalDistance < bestDistance then
+            return #CHECKPOINTS + 1,
+                FINAL_TARGET,
+                finalDistance
+        end
+    end
+
+    return bestIndex,
+        bestPoint,
+        bestDistance
+end
+
+local function classifyTweenReposition(route)
+    if not alive() then
+        return "dead"
+    end
+
+    releaseAll()
+    zeroVelocity()
+
+    local walkingIndex,
+        walkingPoint =
+        getNearestWalkingPoint(route)
+
+    local walkingHeightDifference =
+        math.huge
+
+    local walkingDistance =
+        math.huge
+
+    if walkingIndex and walkingPoint then
+        walkingHeightDifference =
+            math.abs(
+                root.Position.Y
+                - walkingPoint.Y
+            )
+
+        walkingDistance =
+            horizontalDistance(
+                root.Position,
+                walkingPoint
+            )
+    end
+
+    local tweenIndex,
+        tweenPoint,
+        tweenDistance =
+        getNearestTweenCheckpoint()
+
+    if tweenIndex
+        and tweenPoint
+        and tweenDistance <= walkingDistance then
+
+        log(
+            "Reposition - tween point "
+            .. tostring(tweenIndex)
+        )
+
+        return "tween", tweenIndex
+    end
+
+    if walkingIndex
+        and walkingHeightDifference
+            <= MAX_RECOVERY_HEIGHT_DIFFERENCE then
+
+        log(
+            "Reposition - walking point "
+            .. tostring(walkingIndex)
+        )
+
+        return "walk", walkingIndex
+    end
+
+    if tweenIndex and tweenPoint then
+        log(
+            "Reposition - tween point "
+            .. tostring(tweenIndex)
+        )
+
+        return "tween", tweenIndex
+    end
+
+    log(
+        "Reposition at invalid height - resetting"
+    )
+
+    return "reset"
+end
+
+-- Tween
+
+local function tweenAttempt(
+    target,
+    ignoreDeviation,
+    stabilizeVelocity
+)
+    if not alive() then
+        return false, "dead"
+    end
+
+    local startPosition =
+        root.Position
+
+    local distance =
+        (target - startPosition).Magnitude
+
+    if distance <= 0.001 then
+        return true
+    end
+
+    local duration =
+        distance / TWEEN_SPEED
+
+    local elapsed = 0
+    local completed = false
+    local failureReason = nil
+
+    local lastMovementPosition =
+        startPosition
+
+    local lastMovementTime =
+        os.clock()
+
+    local tweenStartTime =
+        os.clock()
+
+    if stabilizeVelocity then
+        zeroVelocity()
+    end
+
+    local connection
+
+    connection =
+        RunService.Heartbeat:Connect(
+            function(deltaTime)
+                if completed
+                    or failureReason then
+
+                    return
+                end
+
+                if not alive() then
+                    failureReason = "dead"
+                    return
+                end
+
+                elapsed =
+                    elapsed + deltaTime
+
+                local alpha =
+                    math.min(
+                        elapsed / duration,
+                        1
+                    )
+
+                local expectedPosition =
+                    startPosition
+                    + (target - startPosition)
+                    * alpha
+
+                local actualPosition =
+                    root.Position
+
+                if not ignoreDeviation then
+                    local deviation =
+                        (
+                            actualPosition
+                            - expectedPosition
+                        ).Magnitude
+
+                    if deviation > MAX_DEVIATION then
+                        failureReason =
+                            "unexpected_position"
+
+                        return
+                    end
+                end
+
+                if os.clock() - tweenStartTime
+                    >= TWEEN_STALL_GRACE then
+
+                    local movement =
+                        (
+                            actualPosition
+                            - lastMovementPosition
+                        ).Magnitude
+
+                    if movement
+                        >= TWEEN_MIN_MOVEMENT then
+
+                        lastMovementPosition =
+                            actualPosition
+
+                        lastMovementTime =
+                            os.clock()
+
+                    elseif os.clock()
+                        - lastMovementTime
+                        >= TWEEN_STALL_TIME then
+
+                        failureReason =
+                            "stalled"
+
+                        return
+                    end
+                end
+
+                if stabilizeVelocity then
+                    zeroVelocity()
+                end
+
+                root.CFrame =
+                    CFrame.new(
+                        expectedPosition.X,
+                        expectedPosition.Y,
+                        expectedPosition.Z
+                    )
+
+                if stabilizeVelocity then
+                    zeroVelocity()
+                end
+
+                if alpha >= 1 then
+                    completed = true
+                end
+            end
+        )
+
+    while enabled
+        and not completed
+        and not failureReason do
+
+        wait(0.01)
+    end
+
+    connection:Disconnect()
+
+    if stabilizeVelocity then
+        zeroVelocity()
+    end
+
+    if not enabled then
+        return false, "disabled"
+    end
+
+    if failureReason then
+        return false, failureReason
+    end
+
+    root.CFrame =
+        CFrame.new(
+            target.X,
+            target.Y,
+            target.Z
+        )
+
+    if stabilizeVelocity then
+        zeroVelocity()
+    end
+
+    return true
+end
+
+local function tweenTo(
+    target,
+    ignoreDeviation,
+    stabilizeVelocity
+)
+    while enabled do
+        if not alive() then
+            return false, "dead"
+        end
+
+        local success, reason =
+            tweenAttempt(
+                target,
+                ignoreDeviation,
+                stabilizeVelocity
+            )
+
+        if success then
+            return true
+        end
+
+        if reason == "stalled" then
+            releaseAll()
+
+            log("Tween stopped - retrying")
+
+            wait(RETRY_INTERVAL)
+
+            if alive() then
+                enableNoclip()
+            end
+
+        elseif reason
+            == "unexpected_position" then
+
+            return false, reason
+
+        else
+            return false, reason
+        end
+    end
+
+    return false, "disabled"
+end
+
+local function runTweenRoute(startIndex)
+    local index =
+        startIndex or 1
+
+    while index <= #CHECKPOINTS do
+        if not alive() then
+            return false, "dead"
+        end
+
+        local target =
+            CHECKPOINTS[index]
+
+        local verticalClimb =
+            index == 9
+
+        local success, reason =
+            tweenTo(
+                target,
+                verticalClimb,
+                verticalClimb
+            )
+
+        if not success then
+            return false,
+                reason,
+                index
+        end
+
+        index = index + 1
+    end
+
+    if not alive() then
+        return false, "dead"
+    end
+
+    local finalSuccess,
+        finalReason =
+        tweenTo(
+            FINAL_TARGET,
+            false,
+            false
+        )
+
+    if not finalSuccess then
+        return false,
+            finalReason,
+            #CHECKPOINTS + 1
+    end
+
+    return true
+end
+
+-- Reset
+
+local function sendResetSequence()
+    releaseAll()
+    zeroVelocity()
+
+    wait(0.2)
+
+    tapKey(VK_ESCAPE)
+    wait(0.2)
+
+    tapKey(VK_R)
+    wait(0.2)
+
+    tapKey(VK_L)
+    wait(0.2)
+
+    tapKey(VK_ENTER)
+end
+
+local function resetCharacter()
+    if not enabled then
+        return false
+    end
+
+    releaseAll()
+    disableNoclip()
+    zeroVelocity()
+
+    local oldCharacter =
+        player.Character
+
+    log("Resetting")
+
+    while enabled do
+        if player.Character ~= oldCharacter then
+            break
+        end
+
+        local oldHumanoid =
+            oldCharacter
+            and oldCharacter:FindFirstChild(
+                "Humanoid"
+            )
+
+        if not oldCharacter
+            or not oldHumanoid
+            or oldHumanoid.Health <= 0 then
+
+            break
+        end
+
+        sendResetSequence()
+
+        local responseStart =
+            os.clock()
+
+        while enabled
+            and os.clock() - responseStart
+                < RESET_RESPONSE_TIMEOUT do
+
+            if player.Character
+                ~= oldCharacter then
+
+                break
+            end
+
+            local currentCharacter =
+                player.Character
+
+            local currentHumanoid =
+                currentCharacter
+                and currentCharacter:FindFirstChild(
+                    "Humanoid"
+                )
+
+            if not currentCharacter
+                or not currentHumanoid
+                or currentHumanoid.Health <= 0 then
+
+                break
+            end
+
+            wait(0.1)
+        end
+
+        if player.Character ~= oldCharacter then
+            break
+        end
+
+        local currentCharacter =
+            player.Character
+
+        local currentHumanoid =
+            currentCharacter
+            and currentCharacter:FindFirstChild(
+                "Humanoid"
+            )
+
+        if not currentCharacter
+            or not currentHumanoid
+            or currentHumanoid.Health <= 0 then
+
+            break
+        end
+
+        log("Reset not detected - retrying")
+
+        releaseAll()
+
+        wait(RESET_RETRY_INTERVAL)
+    end
+
+    while enabled do
+        local newCharacter =
+            player.Character
+
+        if newCharacter
+            and newCharacter ~= oldCharacter then
+
+            local newRoot =
+                newCharacter:FindFirstChild(
+                    "HumanoidRootPart"
+                )
+
+            local newHumanoid =
+                newCharacter:FindFirstChild(
+                    "Humanoid"
+                )
+
+            if newRoot
+                and newHumanoid
+                and newHumanoid.Health > 0 then
+
+                character = newCharacter
+                root = newRoot
+                humanoid = newHumanoid
+                camera = Workspace.CurrentCamera
+
+                releaseAll()
+                zeroVelocity()
+
+                log("Respawned")
+
+                return true
+            end
+        end
+
+        wait(0.1)
+    end
+
+    return false
+end
+
+-- Route state
+
+local function runRouteState(route)
+    local phase = "walk"
+    local walkIndex = 1
+    local tweenIndex = 1
+
+    while enabled and alive() do
+        if phase == "walk" then
+            log("Starting path")
+
+            local walked, walkReason =
+                walkRoute(
+                    route,
+                    walkIndex
+                )
+
+            if not walked then
+                if walkReason == "reset" then
+                    return false,
+                        "force_reset"
+                end
+
+                return false, walkReason
+            end
+
+            releaseAll()
+
+            if not alive() then
+                return false, "dead"
+            end
+
+            phase = "tween"
+            tweenIndex = 1
+
+            log("Starting route")
+        end
+
+        if phase == "tween" then
+            local tweened,
+                tweenReason =
+                runTweenRoute(tweenIndex)
+
+            if tweened then
+                releaseAll()
+                zeroVelocity()
+
+                log("Final position reached")
+
+                return true
+            end
+
+            if tweenReason
+                == "unexpected_position" then
+
+                releaseAll()
+                zeroVelocity()
+
+                log("Reposition detected")
+
+                if not waitForRouteClear() then
+                    return false, "dead"
+                end
+
+                if not alive() then
+                    return false, "dead"
+                end
+
+                enableNoclip()
+
+                local recoveryType,
+                    recoveryIndex =
+                    classifyTweenReposition(route)
+
+                if recoveryType == "walk" then
+                    phase = "walk"
+                    walkIndex =
+                        recoveryIndex
+
+                    log("Resuming walking")
+
+                elseif recoveryType
+                    == "tween" then
+
+                    phase = "tween"
+                    tweenIndex =
+                        recoveryIndex
+
+                    log("Resuming route")
+
+                elseif recoveryType
+                    == "reset" then
+
+                    return false,
+                        "force_reset"
+
+                else
+                    return false, "dead"
+                end
+            else
+                return false, tweenReason
+            end
+        end
+    end
+
+    return false, "dead"
+end
+
+-- Attempt
+
+local function runAttempt()
+    if not acquireCharacter() then
+        return false, "disabled"
+    end
+
+    releaseAll()
+
+    -- IMPORTANT:
+    -- Every fresh character is forced to the good
+    -- spawn height BEFORE route detection.
+    enableNoclip()
+
+    if not forceGoodSpawnHeight() then
+        return false, "dead"
+    end
+
+    if not alive() then
+        return false, "dead"
+    end
+
+    -- Route selection now always happens AFTER
+    -- the Y correction.
+    local route =
+        getNearestRoute()
+
+    if not route then
+        return false, "no_route"
+    end
+
+    -- Only after spawn normalization and route
+    -- selection do we wait for the main route
+    -- to be clear.
+    if not waitForRouteClear() then
+        return false, "dead"
+    end
+
+    if not alive() then
+        return false, "dead"
+    end
+
+    local clear = routeClear()
+
+    if not clear then
+        return false, "route_blocked"
+    end
+
+    enableNoclip()
+
+    return runRouteState(route)
+end
+
+-- Main
+
+log("Ready")
+
+while enabled do
+    cleanupAttempt()
+
+    local success, reason =
+        runAttempt()
+
+    cleanupAttempt()
+
+    if success then
+        releaseAll()
+        zeroVelocity()
+
+        log("Reset in 15 seconds")
+
+        wait(SUCCESS_DELAY)
+
+        if enabled then
+            resetCharacter()
+        end
+
+    elseif reason == "force_reset" then
+        releaseAll()
+        zeroVelocity()
+
+        log("Unsafe recovery - resetting")
+
+        if enabled then
+            resetCharacter()
+        end
+
+    elseif reason == "dead" then
+        releaseAll()
+        wait(0.1)
+
+    else
+        releaseAll()
+        wait(0.1)
+    end
+end
+
+cleanupAttempt()
+
+if logPositionConnection then
+    logPositionConnection:Disconnect()
+end
+
+pcall(function()
+    logBackground:Remove()
+end)
+
+pcall(function()
+    logTitle:Remove()
+end)
+
+for _, drawing in ipairs(logDrawings) do
+    pcall(function()
+        drawing:Remove()
+    end)
+end
