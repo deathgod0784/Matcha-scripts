@@ -1,0 +1,85 @@
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+
+local Characters = {}
+local SeenPlayers = {}
+
+local function Apply(character)
+    if not character then
+        return
+    end
+
+    for _, obj in ipairs(character:GetDescendants()) do
+        local okType, isPart = pcall(function()
+            return obj:IsA("BasePart")
+        end)
+
+        if okType and isPart then
+            local okRead, collidable = pcall(function()
+                return obj.CanCollide
+            end)
+
+            if okRead and collidable == true then
+                pcall(function()
+                    obj.CanCollide = false
+                end)
+            end
+        end
+    end
+end
+
+local function Scan()
+    local playersNow = {}
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            playersNow[player] = true
+
+            local character = player.Character
+            local data = Characters[player]
+
+            if not character then
+                Characters[player] = nil
+            elseif not data or data.Character ~= character then
+                local duration = SeenPlayers[player] and 5 or 10
+
+                SeenPlayers[player] = true
+                Characters[player] = {
+                    Character = character,
+                    Started = os.clock(),
+                    Duration = duration,
+                    LastApply = os.clock()
+                }
+
+                Apply(character)
+            elseif os.clock() - data.Started < data.Duration
+                and os.clock() - data.LastApply >= 0.5 then
+
+                Apply(character)
+                data.LastApply = os.clock()
+            end
+        end
+    end
+
+    for player in pairs(Characters) do
+        if not playersNow[player] then
+            Characters[player] = nil
+            SeenPlayers[player] = nil
+        end
+    end
+
+    for player in pairs(SeenPlayers) do
+        if not playersNow[player] then
+            SeenPlayers[player] = nil
+        end
+    end
+end
+
+Scan()
+
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        Scan()
+    end
+end)
