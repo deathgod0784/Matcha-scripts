@@ -14,6 +14,12 @@ function rng:NextNumber(a, b)
 end
 
 local env = type(getgenv) == "function" and getgenv() or _G
+local detector = env.__FishDetector
+
+if type(detector) == "table" and type(detector.Stop) == "function" then
+    pcall(detector.Stop)
+end
+
 local old = env.__ReelSession
 local cachedFishDictionary
 local cachedActiveNode
@@ -62,11 +68,10 @@ local C = {
     NormalWait = 1,
     NormalDip = 0.15,
     CatchDelay = 0.9,
-    IdentifyTimeout = 2,
     MaxBar = 1.1,
     MinBar = 0.005,
     StreakMin = 70,
-    StreakMax = 100
+    StreakMax = 200
 }
 
 local eligible = {
@@ -85,12 +90,10 @@ local S = {
     busy = false,
     initialized = false,
     layout = "table16-array24-70bb-v1",
-
     drawings = {},
     status = "SCANNING",
     scanPhase = "Preparing cache",
     start = os.clock(),
-
     library = nil,
     controller = nil,
     activeNode = nil,
@@ -98,35 +101,31 @@ local S = {
     awaitingActiveReel = false,
     lastResolveAt = -100,
     cache = {},
+    rarityCacheReady = false,
+    rarityCount = 0,
     gcResults = nil,
-
     reel = nil,
     lastFinished = nil,
     lastRodState = nil,
-
     nextCast = 0,
     lastCast = -100,
     lastShake = -100,
     castAttemptAt = nil,
     lastCatchAt = nil,
     castAttemptsSinceCatch = 0,
-
     streak = nil,
     streakAvailable = false,
-    streakLimit = rng:NextInteger(70, 100),
+    streakLimit = rng:NextInteger(70, 200),
     streakObject = nil,
-
     eligibleCatches = 0,
     perfectSlots = {},
     perfectTarget = 0,
     batchNumber = 1,
     batchPerfectConfirmed = 0,
     batchNormalConfirmed = 0,
-
     writes = 0,
     keyHeld = false,
     hasToggled = false,
-
     freeze = false,
     freezeHeld = false,
     freezeCFrame = nil,
@@ -138,7 +137,6 @@ local S = {
     freezeOrientation = nil,
     freezeOriginals = nil,
     freezeRoot = nil,
-
     validatedReelPtr = nil,
     invalidReelPtr = nil,
     lockNoticeAt = -100
@@ -288,6 +286,14 @@ local freezeKey = draw("Text", {
     Visible = true
 })
 
+local function controlsReady()
+    return S.alive
+        and S.initialized
+        and not S.busy
+        and S.status ~= "INIT FAILED"
+        and S.status ~= "ERROR"
+end
+
 local function render()
     local camera = workspace.CurrentCamera
     if not camera then return end
@@ -299,6 +305,7 @@ local function render()
 
     local failed = S.status == "INIT FAILED" or S.status == "ERROR"
     local scanning = not failed and (S.busy or not S.initialized)
+    local locked = not controlsReady()
 
     local fishLabel = failed and "Error"
         or (scanning and "Scanning"
@@ -311,7 +318,8 @@ local function render()
         or (S.hasToggled and Color3.fromRGB(145, 158, 177)
         or Color3.fromRGB(105, 179, 237))))
 
-    local freezeColor = S.freeze
+    local freezeColor = locked and Color3.fromRGB(119, 131, 147)
+        or S.freeze
         and (S.freezeMode == "Position"
         and Color3.fromRGB(236, 190, 102)
         or Color3.fromRGB(98, 220, 165))
@@ -340,7 +348,7 @@ local function render()
     fishKeyBG.Position = Vector2.new(x + w - 44, y + 45)
     fishKeyBG.Size = Vector2.new(25, 25)
     fishKey.Position = Vector2.new(x + w - 36, y + 48)
-    fishKey.Color = scanning
+    fishKey.Color = locked
         and Color3.fromRGB(119, 131, 147)
         or Color3.fromRGB(232, 240, 251)
 
@@ -348,13 +356,17 @@ local function render()
     freezeDot.Color = freezeColor
     freezeTitle.Position = Vector2.new(x + 34, y + 85)
     freezeStatus.Position = Vector2.new(x + 34, y + 104)
-    freezeStatus.Text = not S.freeze and "Off"
-        or (S.freezeMode == "Position" and "Position only" or "On")
+    freezeStatus.Text = locked and "Locked"
+        or (not S.freeze and "Off"
+        or (S.freezeMode == "Position" and "Position only" or "On"))
     freezeStatus.Color = freezeColor
 
     freezeKeyBG.Position = Vector2.new(x + w - 44, y + 93)
     freezeKeyBG.Size = Vector2.new(25, 25)
     freezeKey.Position = Vector2.new(x + w - 36, y + 96)
+    freezeKey.Color = locked
+        and Color3.fromRGB(119, 131, 147)
+        or Color3.fromRGB(232, 240, 251)
 end
 
 local function status(value)
@@ -724,7 +736,7 @@ local function resolveActiveOnReel()
     end
 
     local now = os.clock()
-    if now - S.lastResolveAt < 0.18 then return end
+    if now - S.lastResolveAt < C.Tick then return end
 
     S.lastResolveAt = now
 
@@ -739,21 +751,106 @@ local function resolveActiveOnReel()
     end
 end
 
-local function rarity(name)
-    if type(name) ~= "string" or name == "" then return nil end
-    if S.cache[name] then return S.cache[name] end
+local function buildRarityCache()
+    S.cache = {}
+    S.rarityCacheReady = false
+    S.rarityCount = 0
 
-    local n = field(S.library, name)
-    if not n or tag(n) ~= 6 then return nil end
+    local base, count = tableInfo(S.library)
 
-    local fish = read("uintptr_t", n)
-    local rn = field(fish, "Rarity")
-    local value = rn and select(1, valueAt(rn))
-
-    if type(value) == "string" then
-        S.cache[name] = value
-        return value
+    if not base then
+        S.lastError = "Fish dictionary layout not verified"
+        return false
     end
+
+    for i = 0, count - 1 do
+        if not S.alive then return false end
+
+        local node = base + i * L.NodeSize
+        local name = keyAt(node)
+
+        if type(name) == "string" and tag(node) == 6 then
+            local definition = read("uintptr_t", node)
+            local rarityNode = field(definition, "Rarity")
+            local value = rarityNode and select(1, valueAt(rarityNode))
+
+            if tag(rarityNode) == 5
+                and type(value) == "string"
+                and value ~= "" then
+                S.cache[name] = value
+                S.rarityCount = S.rarityCount + 1
+            end
+        end
+
+        if i > 0 and i % 128 == 0 then
+            task.wait()
+
+            local currentBase, currentCount = tableInfo(S.library)
+
+            if currentBase ~= base or currentCount ~= count then
+                S.lastError = "Fish dictionary changed during indexing; rescan"
+                return false
+            end
+        end
+    end
+
+    local currentBase, currentCount = tableInfo(S.library)
+
+    if currentBase ~= base or currentCount ~= count
+        or S.cache.Trout ~= "Common" then
+        S.lastError = "Fish rarity cache not verified"
+        return false
+    end
+
+    S.rarityCacheReady = true
+    return true
+end
+
+local function identifyFish(data)
+    local fishNode = field(data.ptr, "fish")
+    data.fields.fish = fishNode
+
+    local name, direct
+
+    if tag(fishNode) == 6 then
+        local fish = read("uintptr_t", fishNode)
+        local nameNode = field(fish, "Name")
+        local rarityNode = field(fish, "Rarity")
+
+        if tag(nameNode) == 5 then
+            name = select(1, valueAt(nameNode))
+        end
+
+        if tag(rarityNode) == 5 then
+            direct = select(1, valueAt(rarityNode))
+        end
+    elseif tag(fishNode) == 5 then
+        name = select(1, valueAt(fishNode))
+    end
+
+    data.name = type(name) == "string" and name ~= "" and name or nil
+    data.rarity = nil
+
+    if not data.name then
+        data.identifyStatus = "Waiting for fish name"
+        return false
+    end
+
+    local cached = S.rarityCacheReady and S.cache[data.name]
+
+    if not cached then
+        data.identifyStatus = "Fish missing from rarity cache: " .. data.name
+        return false
+    end
+
+    if type(direct) == "string" and direct ~= "" and direct ~= cached then
+        data.identifyStatus = "Rarity mismatch: fish=" .. direct .. ", cache=" .. cached
+        return false
+    end
+
+    data.rarity = cached
+    data.identifyStatus = "Dictionary match"
+    return true
 end
 
 local function generateBatch()
@@ -761,7 +858,10 @@ local function generateBatch()
     S.perfectTarget = rng:NextInteger(1, 3)
 
     local positions = {}
-    for i = 1, 10 do positions[i] = i end
+
+    for i = 1, 10 do
+        positions[i] = i
+    end
 
     for i = 10, 2, -1 do
         local j = rng:NextInteger(1, i)
@@ -974,27 +1074,7 @@ end
 
 local function resolve(data)
     if data.resolved then return end
-
-    if not data.name then
-        local fishNode = data.fields.fish
-        local fish = fishNode
-            and tag(fishNode) == 6
-            and read("uintptr_t", fishNode)
-
-        local nameNode = field(fish, "Name")
-        data.name = nameNode and select(1, valueAt(nameNode))
-    end
-
-    if not data.rarity
-        and (not data.nextRarityAt or os.clock() >= data.nextRarityAt) then
-        data.nextRarityAt = os.clock() + 0.30
-        data.rarity = rarity(data.name)
-    end
-
-    if not data.rarity
-        and os.clock() - data.started < C.IdentifyTimeout then
-        return
-    end
+    if not identifyFish(data) then return end
 
     data.resolved = true
     data.eligible = eligible[data.rarity] == true
@@ -1265,12 +1345,23 @@ local function initialize()
         return
     end
 
+    if S.library then
+        S.scanPhase = "Caching fish names and rarities"
+        buildRarityCache()
+    end
+
+    if not S.alive then
+        S.busy = false
+        return
+    end
+
     local activeVerified = validActiveNode(S.activeNode)
 
     S.awaitingActiveReel = not activeVerified
         and #S.candidateControllers > 0
 
     S.initialized = S.library ~= nil
+        and S.rarityCacheReady
         and (activeVerified or S.awaitingActiveReel)
 
     S.busy = false
@@ -1284,7 +1375,9 @@ local function initialize()
         if not S.lastError then
             S.lastError = not S.library
                 and "Fish dictionary not verified"
-                or "Reel controller not verified"
+                or (not S.rarityCacheReady
+                and "Fish rarity cache not verified"
+                or "Reel controller not verified")
         end
 
         S.scanPhase = S.lastError
@@ -1294,6 +1387,7 @@ end
 
 function S.Rescan()
     if S.busy or not S.alive then return end
+    if S.freeze then S.ToggleFreeze() end
 
     S.on = false
     if S.reel then endReel("rescan", false) end
@@ -1301,6 +1395,8 @@ function S.Rescan()
     S.initialized = false
     S.library, S.activeNode, S.controller = nil, nil, nil
     S.cache, S.candidateControllers = {}, {}
+    S.rarityCacheReady, S.rarityCount = false, 0
+    fieldCache, fieldCacheCount = {}, 0
     S.reel, S.lastFinished = nil, nil
     S.awaitingActiveReel = false
 
@@ -1320,8 +1416,9 @@ function S.Rescan()
 end
 
 function S.Toggle()
-    if not S.initialized or S.busy then
-        if not S.busy and S.status == "INIT FAILED" then
+    if not controlsReady() then
+        if S.alive and not S.busy
+            and (S.status == "INIT FAILED" or S.status == "ERROR") then
             S.Rescan()
         end
 
@@ -1338,6 +1435,7 @@ function S.Toggle()
         if S.reel then
             endReel("manual OFF", false)
         end
+
         S.lastFinished = nil
         status("OFF")
     end
@@ -1448,6 +1546,11 @@ end
 local function freezeStep()
     if not S.alive or not S.freeze then return end
 
+    if not controlsReady() then
+        clearFreeze()
+        return
+    end
+
     local now = os.clock()
 
     if S.freezeLastStep and now - S.freezeLastStep < 0.20 then
@@ -1502,6 +1605,11 @@ end
 function S.ToggleFreeze()
     if S.freeze then
         clearFreeze()
+        return
+    end
+
+    if not controlsReady() then
+        render()
         return
     end
 
