@@ -27,7 +27,7 @@ local cachedControllers
 local saved = env.__ReelProgress
 
 if type(old) == "table" then
-    if old.layout == "table16-array24-70bb-v1" then
+    if old.layout == "table32-array40-dd59-v1" then
         cachedFishDictionary = old.library
         cachedActiveNode = old.activeNode
         cachedControllers = old.candidateControllers
@@ -44,10 +44,10 @@ if type(old) == "table" then
 end
 
 local L = {
-    TableTag = 1,
+    TableTag = 0,
     TableExponent = 4,
-    TableNodes = 16,
-    TableArray = 24,
+    TableNodes = 32,
+    TableArray = 40,
     TableArrayCount = 8,
     NodeSize = 32,
     ValueSize = 16,
@@ -89,7 +89,7 @@ local S = {
     on = false,
     busy = false,
     initialized = false,
-    layout = "table16-array24-70bb-v1",
+    layout = "table32-array40-dd59-v1",
     drawings = {},
     status = "SCANNING",
     scanPhase = "Preparing cache",
