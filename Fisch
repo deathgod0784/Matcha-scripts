@@ -1585,7 +1585,10 @@ local function newReel(ptr)
         activeSeen = false,
         dipFinished = false,
         readySince = nil,
-        dipSince = nil
+        dipSince = nil,
+        base = {},
+        lastWrite = {},
+        barMisses = 0
     }
 
     for _, name in ipairs({
@@ -1597,34 +1600,6 @@ local function newReel(ptr)
         "_active_modifiers"
     }) do
         data.fields[name] = field(ptr, name)
-    end
-
-    data.minimumNode = data.fields.minBarSize
-
-    local modsNode = data.fields._active_modifiers
-    local mods = modsNode
-        and tag(modsNode) == 6
-        and read("uintptr_t", modsNode)
-
-    local barNode = field(mods, "barSize")
-    local bar = barNode
-        and tag(barNode) == 6
-        and read("uintptr_t", barNode)
-
-    local addNode = field(bar, "add")
-    local add = addNode
-        and tag(addNode) == 6
-        and read("uintptr_t", addNode)
-
-    local slot = arraySlot(add, 1)
-
-    if pointer(slot) and tag(slot) == 3 then
-        data.slot = slot
-        data.originalModifier = read("double", slot)
-    end
-
-    if data.minimumNode and tag(data.minimumNode) == 3 then
-        data.originalMinimum = read("double", data.minimumNode)
     end
 
     local fishNode = data.fields.fish
@@ -1646,72 +1621,128 @@ local function bool(data, name)
     return t == 1 and v ~= nil and v ~= 0 and v ~= false
 end
 
+local function tableAt(parent, name)
+    local node = field(parent, name)
+    if not node or tag(node) ~= 6 then return nil end
+
+    local p = read("uintptr_t", node)
+    if tableInfo(p) then return p end
+end
+
+-- Walks the path again on every call: the game reallocates barSize.add when the rod's
+-- modifiers are attached at ready, so no slot address may be cached across ticks.
+local function resolveBar(data)
+    local ptr = data.ptr
+    local node = field(ptr, "minBarSize")
+
+    if not node or tag(node) ~= 3 then return nil end
+
+    local mods = tableAt(ptr, "_active_modifiers")
+    local barAdd = tableAt(tableAt(mods, "barSize"), "add")
+    local minAdd = tableAt(tableAt(mods, "minBarSize"), "add")
+
+    return {
+        node = node,
+        bar = arraySlot(barAdd, 1),
+        mod = arraySlot(minAdd, 1)
+    }
+end
+
+-- The baseline is the last value that is not ours, so a rod or the game that legitimately
+-- changes a target is followed instead of being overwritten with a stale copy.
+local function trackBar(data, key, address)
+    local current = read("double", address)
+
+    if type(current) ~= "number" or current ~= current then
+        return nil
+    end
+
+    if data.base[key] == nil or current ~= data.lastWrite[key] then
+        data.base[key] = current
+    end
+
+    return data.base[key]
+end
+
+local function setBar(data, key, address, value)
+    local current = read("double", address)
+
+    if current == value then
+        data.lastWrite[key] = value
+        return true
+    end
+
+    if write(address, value) then
+        data.lastWrite[key] = value
+        return true
+    end
+
+    return false
+end
+
 local function barIsCurrent(data)
-    if not data or not validActiveNode(S.activeNode) then
-        return false
-    end
-
-    if tag(S.activeNode) ~= 6
-        or read("uintptr_t", S.activeNode) ~= data.ptr then
-        return false
-    end
-
-    if field(data.ptr, "minBarSize") ~= data.minimumNode then
-        return false
-    end
-
-    local modsNode = field(data.ptr, "_active_modifiers")
-    local mods = modsNode
-        and tag(modsNode) == 6
-        and read("uintptr_t", modsNode)
-
-    local barNode = field(mods, "barSize")
-    local bar = barNode
-        and tag(barNode) == 6
-        and read("uintptr_t", barNode)
-
-    local addNode = field(bar, "add")
-    local add = addNode
-        and tag(addNode) == 6
-        and read("uintptr_t", addNode)
-
-    return arraySlot(add, 1) == data.slot
-        and data.slot ~= nil
-        and tag(data.slot) == 3
-        and tag(data.minimumNode) == 3
+    return data ~= nil
+        and validActiveNode(S.activeNode)
+        and tag(S.activeNode) == 6
+        and read("uintptr_t", S.activeNode) == data.ptr
 end
 
 local function applyBar(data, mode)
     if not barIsCurrent(data) then return end
-    if not data.slot or not data.minimumNode then return end
+    if mode ~= "RESTORE" and not bool(data, "ready") then return end
 
-    local modifier = mode == "BIG"
-        and data.originalModifier
-        or C.MinBar
+    local target = resolveBar(data)
 
-    local minimum = mode == "BIG"
-        and C.MaxBar
-        or data.originalMinimum
+    if not target or not target.bar then
+        data.barMisses = data.barMisses + 1
 
-    if type(modifier) ~= "number"
-        or type(minimum) ~= "number" then
+        if data.barMisses == 8 then
+            S.lastError = "bar targets not resolved (minBarSize / barSize.add[1])"
+        end
+
         return
     end
 
-    local a, b
+    data.barMisses = 0
+
+    local barBase = trackBar(data, "bar", target.bar)
+    local nodeBase = trackBar(data, "node", target.node)
+    local modBase = target.mod and trackBar(data, "mod", target.mod)
+    local minBase = modBase or nodeBase
+
+    if not barBase or not minBase then return end
+
+    local barValue, minValue
 
     if mode == "BIG" then
-        a = write(data.minimumNode, minimum)
-        b = write(data.slot, modifier)
+        barValue, minValue = barBase, C.MaxBar
+    elseif mode == "SMALL" then
+        barValue, minValue = C.MinBar, minBase
     else
-        a = write(data.slot, modifier)
-        b = write(data.minimumNode, minimum)
+        barValue, minValue = barBase, minBase
     end
 
-    if not a or not b then
-        if not data.writeWarning then
-            data.writeWarning = true
+    local ok = true
+
+    if mode == "SMALL" then
+        ok = setBar(data, "bar", target.bar, barValue) and ok
+
+        if target.mod then
+            ok = setBar(data, "mod", target.mod, minValue) and ok
         end
+
+        ok = setBar(data, "node", target.node, minValue) and ok
+    else
+        if target.mod then
+            ok = setBar(data, "mod", target.mod, minValue) and ok
+        end
+
+        ok = setBar(data, "node", target.node, minValue) and ok
+        ok = setBar(data, "bar", target.bar, barValue) and ok
+    end
+
+    if not ok and not data.writeWarning then
+        data.writeWarning = true
     end
 
     if data.phase ~= mode then
@@ -1720,19 +1751,7 @@ local function applyBar(data, mode)
 end
 
 local function restoreBar(data)
-    if not barIsCurrent(data) then return end
-
-    if data.slot
-        and tag(data.slot) == 3
-        and type(data.originalModifier) == "number" then
-        write(data.slot, data.originalModifier)
-    end
-
-    if data.minimumNode
-        and tag(data.minimumNode) == 3
-        and type(data.originalMinimum) == "number" then
-        write(data.minimumNode, data.originalMinimum)
-    end
+    applyBar(data, "RESTORE")
 end
 
 local function resolve(data)
@@ -1835,15 +1854,6 @@ local function updateReel()
 
     local data = S.reel
     if not data then return end
-
-    if not data.slot or data.originalMinimum == nil then
-        local fresh = newReel(ptr)
-
-        data.slot = fresh.slot
-        data.minimumNode = fresh.minimumNode
-        data.originalModifier = fresh.originalModifier
-        data.originalMinimum = fresh.originalMinimum
-    end
 
     for _, name in ipairs({"fish", "ready", "active", "isPaused"}) do
         data.fields[name] = field(data.ptr, name)
