@@ -64,6 +64,7 @@ local L = {
 local C = {
     Key = 0x50,
     FreezeKey = 0x46,
+    PerfectKey = 0x4A,
     Tick = 0.025,
     CastHold = 0.30,
     CastCooldown = 1.0,
@@ -220,6 +221,7 @@ local S = {
     eligibleCatches = 0,
     perfectSlots = {},
     perfectTarget = 0,
+    perfectMode = "Random",
     batchNumber = 1,
     batchPerfectConfirmed = 0,
     batchNormalConfirmed = 0,
@@ -228,6 +230,7 @@ local S = {
     hasToggled = false,
     freeze = false,
     freezeHeld = false,
+    perfectHeld = false,
     freezeCFrame = nil,
     freezePosition = nil,
     freezeCharacter = nil,
@@ -406,6 +409,56 @@ local freezeKey = draw("Text", {
     Visible = true
 })
 
+local perfectMiddle = draw("Square", {
+    Filled = true,
+    Color = Color3.fromRGB(36, 45, 58),
+    Transparency = 0.75,
+    Visible = true
+})
+
+local perfectDot = draw("Circle", {
+    Radius = 4,
+    NumSides = 24,
+    Thickness = 3,
+    Color = Color3.fromRGB(141, 153, 171),
+    Transparency = 1,
+    Visible = true
+})
+
+local perfectTitle = draw("Text", {
+    Text = "Perfect Catch",
+    Font = Drawing.Fonts.UI,
+    Size = 14,
+    Color = Color3.fromRGB(235, 241, 249),
+    Outline = false,
+    Visible = true
+})
+
+local perfectStatus = draw("Text", {
+    Text = "Random",
+    Font = Drawing.Fonts.UI,
+    Size = 11,
+    Color = Color3.fromRGB(141, 153, 171),
+    Outline = false,
+    Visible = true
+})
+
+local perfectKeyBG = draw("Square", {
+    Filled = true,
+    Color = Color3.fromRGB(36, 46, 62),
+    Transparency = 1,
+    Visible = true
+})
+
+local perfectKey = draw("Text", {
+    Text = "J",
+    Font = Drawing.Fonts.SystemBold,
+    Size = 14,
+    Color = Color3.fromRGB(232, 240, 251),
+    Outline = false,
+    Visible = true
+})
+
 local function controlsReady()
     return S.alive
         and S.initialized
@@ -419,9 +472,9 @@ local function render()
     if not camera then return end
 
     local v = camera.ViewportSize
-    local w, h = 232, 129
+    local w, h = 232, 177
     local x = math.max(8, math.floor(v.X - w - 22))
-    local y = math.max(45, math.floor((v.Y - h) * 0.43))
+    local y = math.max(45, math.floor((v.Y - 129) * 0.43))
 
     local failed = S.status == "INIT FAILED" or S.status == "ERROR"
     local scanning = not failed and (S.busy or not S.initialized)
@@ -443,6 +496,10 @@ local function render()
         and (S.freezeMode == "Position"
         and Color3.fromRGB(236, 190, 102)
         or Color3.fromRGB(98, 220, 165))
+        or Color3.fromRGB(145, 158, 177)
+
+    local perfectColor = S.perfectMode == "Always"
+        and Color3.fromRGB(98, 220, 165)
         or Color3.fromRGB(145, 158, 177)
 
     uiBG.Position = Vector2.new(x, y)
@@ -487,6 +544,20 @@ local function render()
     freezeKey.Color = locked
         and Color3.fromRGB(119, 131, 147)
         or Color3.fromRGB(232, 240, 251)
+
+    perfectMiddle.Position = Vector2.new(x + 12, y + 128)
+    perfectMiddle.Size = Vector2.new(w - 24, 1)
+
+    perfectDot.Position = Vector2.new(x + 20, y + 149)
+    perfectDot.Color = perfectColor
+    perfectTitle.Position = Vector2.new(x + 34, y + 133)
+    perfectStatus.Position = Vector2.new(x + 34, y + 152)
+    perfectStatus.Text = S.perfectMode
+    perfectStatus.Color = perfectColor
+
+    perfectKeyBG.Position = Vector2.new(x + w - 44, y + 141)
+    perfectKeyBG.Size = Vector2.new(25, 25)
+    perfectKey.Position = Vector2.new(x + w - 36, y + 144)
 end
 
 local function status(value)
@@ -1681,7 +1752,7 @@ local function resolve(data)
         data.decision = "lose"
     else
         data.selectedSlot = nextSlot()
-        data.decision = S.perfectSlots[data.selectedSlot]
+        data.decision = (S.perfectMode == "Always" or S.perfectSlots[data.selectedSlot])
             and "perfect"
             or "normal"
     end
@@ -2352,6 +2423,13 @@ function S.ToggleFreeze()
     render()
 end
 
+function S.TogglePerfect()
+    if not S.alive then return end
+
+    S.perfectMode = S.perfectMode == "Always" and "Random" or "Always"
+    render()
+end
+
 function S.ExportProgress()
     local slots = {}
 
@@ -2464,6 +2542,14 @@ task.spawn(function()
         end
 
         S.freezeHeld = freezePressed
+
+        local perfectPressed = active and iskeypressed(C.PerfectKey)
+
+        if perfectPressed and not S.perfectHeld then
+            S.TogglePerfect()
+        end
+
+        S.perfectHeld = perfectPressed
 
         if not S.nextUiRefresh or os.clock() >= S.nextUiRefresh then
             S.nextUiRefresh = os.clock() + 0.5
