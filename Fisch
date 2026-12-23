@@ -55,9 +55,6 @@ local C = {
     Key = 0x50,
     FreezeKey = 0x46,
     PerfectKey = 0x4A,
-    TotemKey = 0x54,
-    TotemRetry = 90,
-    TotemEquipRetry = 2,
     UiRefresh = 0.5,
     Tick = 0.025,
     CastHold = 0.30,
@@ -221,10 +218,6 @@ local S = {
     perfectSlots = {},
     perfectTarget = 0,
     perfectMode = "Random",
-    autoTotem = false,
-    autoTotemNext = 0,
-    autoTotemRunning = false,
-    autoTotemRecoverUntil = 0,
     generation = 0,
     workerGeneration = nil,
     heldKeys = {},
@@ -356,8 +349,7 @@ end
 local rows = {
     makeRow("Auto Fish", "P", "Scanning", palette.yellow, 37, 31),
     makeRow("Freeze", "F", "Off", palette.muted, 85, 80),
-    makeRow("Perfect Catch", "J", "Random", palette.muted, 133, 128),
-    makeRow("Auto Totem", "T", "Off", palette.muted, 181, 176)
+    makeRow("Perfect Catch", "J", "Random", palette.muted, 133, 128)
 }
 
 local lastUiX, lastUiY
@@ -377,7 +369,7 @@ local function render()
     if not camera then return end
 
     local v = camera.ViewportSize
-    local w, h = 232, 225
+    local w, h = 232, 177
     local x = math.max(8, math.floor(v.X - w - 22))
     local y = math.max(45, math.floor((v.Y - 129) * 0.43))
 
@@ -419,9 +411,8 @@ local function render()
         or (S.freezeMode == "Position" and "Position only" or "On"))
 
     local perfectLabel = locked and "Locked" or S.perfectMode
-    local totemLabel = locked and "Locked" or (S.autoTotem and "On" or "Off")
     local signature = fishLabel .. "|" .. freezeLabel .. "|"
-        .. perfectLabel .. "|" .. totemLabel .. "|" .. tostring(locked)
+        .. perfectLabel .. "|" .. tostring(locked)
 
     if signature == lastUiState then return end
 
@@ -445,8 +436,6 @@ local function render()
     update(rows[2], freezeLabel, freezeColor, locked)
     update(rows[3], perfectLabel, locked and palette.disabled
         or (S.perfectMode == "Always" and palette.green or palette.muted), locked)
-    update(rows[4], totemLabel, locked and palette.disabled
-        or (S.autoTotem and palette.green or palette.muted), locked)
 
     lastUiState = signature
 end
@@ -1928,15 +1917,9 @@ end
 
 local function cancelWorker()
     S.generation = S.generation + 1
-    S.autoTotemRunning = false
     S.castAttemptAt = nil
     S.lastRodState = nil
     releaseInputs()
-end
-
-local function waitActive(seconds)
-    task.wait(seconds)
-    return workerCurrent()
 end
 
 local function holdKey(key, seconds)
@@ -2000,100 +1983,6 @@ local function cast()
     S.castAttemptAt = S.lastCast
     S.castAttemptsSinceCatch = S.castAttemptsSinceCatch + 1
     holdMouse(C.CastHold)
-end
-
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-
-local function isDaytime()
-    local world = ReplicatedStorage:FindFirstChild("world")
-    local cycle = world and world:FindFirstChild("cycle")
-    if not cycle then return false end
-
-    local value = string.lower(tostring(cycle.Value or ""))
-    return value == "day"
-end
-
-local function equippedToolName()
-    local character = player.Character
-    if not character then return "" end
-
-    for _, object in ipairs(character:GetChildren()) do
-        if object:IsA("Tool") then
-            return tostring(object.Name or "")
-        end
-    end
-
-    return ""
-end
-
-local function selectSlot(key)
-    if not workerCurrent() then return false end
-    pcall(setrobloxinput, true)
-    keyrelease(key)
-    return holdKey(key, 0.12)
-end
-
-local function selectTotemSlot()
-    for _ = 1, 2 do
-        if not selectSlot(0x37) or not waitActive(0.45) then
-            return false
-        end
-
-        if string.find(string.lower(equippedToolName()), "totem", 1, true) then
-            return true
-        end
-    end
-
-    return false
-end
-
-local function useAutoTotem()
-    if not workerCurrent()
-        or not S.autoTotem
-        or S.autoTotemRunning
-        or os.clock() < S.autoTotemNext
-        or not isDaytime() then
-        return false
-    end
-
-    S.autoTotemRunning = true
-    status("TOTEM SLOT 7")
-
-    if not selectTotemSlot() then
-        S.autoTotemRunning = false
-        if workerCurrent() then
-            status("TOTEM NOT EQUIPPED")
-            S.autoTotemNext = os.clock() + C.TotemEquipRetry
-        end
-        return true
-    end
-
-    if moveToCastPoint() and not waitActive(0.10) then return true end
-
-    local used = false
-    if S.autoTotem and workerCurrent() then
-        status("TOTEM CLICK 1")
-        if not holdMouse(0.10) or not waitActive(0.18) then return true end
-        used = true
-    end
-
-    if S.autoTotem and workerCurrent() then
-        status("TOTEM CLICK 2")
-        if not holdMouse(0.10) or not waitActive(0.18) then return true end
-    end
-
-    if not workerCurrent() then return true end
-    status("RETURNING TO ROD")
-    if not selectSlot(0x31) then return true end
-
-    S.autoTotemNext = used and os.clock() + C.TotemRetry or 0
-    S.autoTotemRecoverUntil = os.clock() + 0.20
-    S.castAttemptAt = nil
-    S.lastCast = -100
-
-    waitActive(0.20)
-    S.autoTotemRunning = false
-    return true
 end
 
 local function initialize()
@@ -2549,14 +2438,6 @@ function S.TogglePerfect()
     render()
 end
 
-function S.ToggleTotem()
-    if not controlsReady() then return end
-
-    S.autoTotem = not S.autoTotem
-    S.autoTotemNext = 0
-    render()
-end
-
 function S.ExportProgress()
     local slots = {}
 
@@ -2652,14 +2533,6 @@ task.spawn(function()
         end
 
         S.perfectHeld = perfectPressed
-
-        local totemPressed = active and iskeypressed(C.TotemKey)
-
-        if totemPressed and not S.totemHeld then
-            S.ToggleTotem()
-        end
-
-        S.totemHeld = totemPressed
 
         if not S.nextUiRefresh or os.clock() >= S.nextUiRefresh then
             S.nextUiRefresh = os.clock() + C.UiRefresh
@@ -2774,16 +2647,7 @@ task.spawn(function()
                     if not workerCurrent() then return end
                     S.lastFinished = nil
 
-                    if os.clock() < S.autoTotemRecoverUntil then
-                        status("TOTEM RECOVER")
-                        return
-                    end
-
                     if os.clock() - S.lastCast >= C.CastCooldown then
-                        if useAutoTotem() then
-                            return
-                        end
-
                         status("CAST")
                         cast()
                     else
