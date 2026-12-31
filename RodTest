@@ -1,0 +1,867 @@
+local TAB, INPUT = "RodTest", "rod_diagnostics_name"
+local INTERVAL, DETAIL_INTERVAL = 0.05, 0.15
+local WAIT_LIMIT, CYCLE_LIMIT = 180, 180
+local MAX_READS, MAX_NODES, MAX_ARRAY = 12000, 256, 24
+local MAX_FIELDS, MAX_TABLES, MAX_EVENTS = 350, 65, 12000
+local MAX_STRUCTURE, MAX_STATS = 120, 2400
+
+local L = {Tag = 0, Exp = 4, ArrayCount = 8, Nodes = 32, Array = 40,
+    NodeSize = 32, ValueSize = 16, ValueTag = 12, KeyPtr = 16,
+    KeyTag = 28, StringData = 24}
+
+local env = _G
+local previous = env.__RodDiagnostics
+if type(previous) == "table" then previous.running = false end
+local S = {running = true, status = "Scanning", results = {}, busy = false}
+env.__RodDiagnostics = S
+
+local function message(s, duration)
+    pcall(notify, s, TAB, duration or 5)
+end
+
+local function pointer(v)
+    return type(v) == "number" and v >= 65536 and v < 9007199254740992
+        and v % 1 == 0
+end
+
+local function finite(v)
+    return type(v) == "number" and v == v and math.abs(v) < 1000000000
+end
+
+local reads, cache, frame, cacheSize = 0, {}, {}, 0
+local function resetReads()
+    reads, frame = 0, {}
+end
+
+local function read(kind, address)
+    if not pointer(address) or reads >= MAX_READS then return nil end
+    reads = reads + 1
+    local ok, v = pcall(memory_read, kind, address)
+    if ok then return v end
+end
+
+local function tag(n)
+    if pointer(n) then return read("int", n + L.ValueTag) end
+end
+
+local function keyAt(n)
+    if not pointer(n) then return nil end
+    local kt = read("int", n + L.KeyTag)
+    if type(kt) ~= "number" or kt % 16 ~= 5 then return nil end
+    local p = read("uintptr_t", n + L.KeyPtr)
+    if pointer(p) then
+        local k = read("string", p + L.StringData)
+        if type(k) == "string" then return k end
+    end
+end
+
+local function tableInfo(p)
+    if not pointer(p) or p % 8 ~= 0 then return end
+    local c = frame[p]
+    if c then return c[1], c[2] end
+    if read("byte", p + L.Tag) ~= 6 then return end
+    local exp, base = read("byte", p + L.Exp), read("uintptr_t", p + L.Nodes)
+    if type(exp) ~= "number" or exp < 0 or exp > 16 or exp % 1 ~= 0
+        or not pointer(base) or base % 8 ~= 0 then return end
+    local count = 2 ^ exp
+    frame[p] = {base, count}
+    return base, count
+end
+
+local function fields(p)
+    local base, count = tableInfo(p)
+    if not base then return end
+    local old, now = cache[p], tick()
+    if old and old.base == base and old.count == count and now - old.at < 0.65 then
+        return old.nodes, count
+    end
+    local nodes = {}
+    for i = 0, math.min(count, MAX_NODES) - 1 do
+        if reads >= MAX_READS then return nodes, count end
+        local n = base + i * L.NodeSize
+        local k = keyAt(n)
+        if k then nodes[k] = n end
+    end
+    if not old then
+        if cacheSize >= 512 then cache, cacheSize = {}, 0 end
+        cacheSize = cacheSize + 1
+    end
+    cache[p] = {base = base, count = count, at = now, nodes = nodes}
+    return nodes, count
+end
+
+local function field(p, name)
+    local nodes = fields(p)
+    local n = nodes and nodes[name]
+    if n and keyAt(n) == name then return n end
+end
+
+local function tableValue(n)
+    if tag(n) == 6 then
+        local p = read("uintptr_t", n)
+        if tableInfo(p) then return p end
+    end
+end
+
+local function tableAt(p, name)
+    return tableValue(field(p, name))
+end
+
+local function scalar(n)
+    local t = tag(n)
+    if t == 3 then
+        local v = read("double", n)
+        if finite(v) then return v end
+    elseif t == 1 then
+        local v = read("byte", n)
+        if v == 0 or v == 1 then return v == 1 end
+    end
+end
+
+local function get(p, name)
+    return scalar(field(p, name))
+end
+
+local function arrayInfo(p)
+    if not tableInfo(p) then return end
+    local count = read("int", p + L.ArrayCount)
+    local base = read("uintptr_t", p + L.Array)
+    if type(count) ~= "number" or count < 0 or count > 1048576 then return end
+    if count == 0 then return 0 end
+    if pointer(base) and base % 8 == 0 then return count, base end
+end
+
+local function passiveName(p)
+    local n = field(tableAt(p, "env"), "PassiveName")
+    if tag(n) ~= 5 then return end
+    local q = read("uintptr_t", n)
+    if not pointer(q) then return end
+    local v = read("string", q + L.StringData)
+    if type(v) == "string" and #v <= 64 and v:match("^[%a][%w _'%-]*$")
+        and not v:match("%d%d%d%d") then return v end
+end
+
+local controllers, candidates, preferred = {}, {}, nil
+local scanInfo = ""
+
+local function scan()
+    resetReads()
+    local started = tick()
+    local ok, entries = pcall(getgc, {"StartReel", "ActiveReel"})
+    if not ok or type(entries) ~= "table" then return false end
+
+    local seenNodes, seenControllers, starts = {}, {}, {}
+    local total, verified = 0, 0
+    local function add(n)
+        if not n or seenNodes[n] then return end
+        local t = tag(n)
+        if keyAt(n) == "ActiveReel" and (t == 0 or t == 6) then
+            candidates[#candidates + 1], seenNodes[n] = n, true
+        end
+    end
+
+    for _, entry in pairs(entries) do
+        if not S.running then return false end
+        resetReads()
+        total = total + 1
+        local n = type(entry) == "table" and (entry.addr or entry.address) or entry
+        local k = keyAt(n)
+        if k == "ActiveReel" then
+            add(n)
+        elseif k == "StartReel" and tag(n) == 7 and #starts < 16 then
+            starts[#starts + 1] = n
+            verified = verified + 1
+        end
+    end
+
+    for _, center in ipairs(starts) do
+        resetReads()
+        for delta = -128, 128 do
+            if not S.running then return false end
+            local n = center + delta * L.NodeSize
+            if keyAt(n) == "__index" and tag(n) == 6 then
+                local p = tableValue(n)
+                if p and not seenControllers[p] and tag(field(p, "StartReel")) == 7
+                    and tag(field(p, "Destroy")) == 7 then
+                    seenControllers[p] = true
+                    controllers[#controllers + 1] = p
+                    add(field(p, "ActiveReel"))
+                end
+            end
+            if delta % 64 == 0 then task.wait() end
+        end
+    end
+    scanInfo = string.format("Initial scan: %.2fs; entries=%d; verified StartReel=%d; controllers=%d; candidate slots=%d",
+        tick() - started, total, verified, #controllers, #candidates)
+    cache, cacheSize = {}, 0
+    return #controllers > 0 or #candidates > 0
+end
+
+local function inspectActive(n)
+    if keyAt(n) ~= "ActiveReel" then return end
+    local p = tableValue(n)
+    if p and tag(field(p, "ready")) == 1 and tag(field(p, "active")) == 1
+        and tag(field(p, "progress")) == 3 and tableAt(p, "_active_modifiers") then
+        return p
+    end
+end
+
+local function resolveActive()
+    local p = inspectActive(preferred)
+    if p then return p, preferred end
+    for _, q in ipairs(controllers) do
+        local n = field(q, "ActiveReel")
+        p = inspectActive(n)
+        if p then preferred = n; return p, n end
+    end
+    for _, n in ipairs(candidates) do
+        p = inspectActive(n)
+        if p then preferred = n; return p, n end
+    end
+end
+
+local player = game:GetService("Players").LocalPlayer
+local function rod(target)
+    local ok, found, state, casted = pcall(function()
+        local character = player.Character
+        if not character then return end
+        for _, tool in ipairs(character:GetChildren()) do
+            if tool:IsA("Tool") and string.lower(tool.Name) == target then
+                local values = tool:FindFirstChild("values")
+                local st = values and values:FindFirstChild("state")
+                local ca = values and values:FindFirstChild("casted")
+                if st and ca and type(st.Value) == "number" then
+                    return true, st.Value, ca.Value == true
+                end
+            end
+        end
+    end)
+    if ok then return found, state, casted end
+end
+
+local ROOT = {"ready", "active", "loaded", "isPaused", "perfect", "onbar",
+    "progressLocked", "progress", "barSize", "minBarSize", "maxBarSize",
+    "barPosition", "fishPosition", "progressefficiency", "trueprogressefficiency",
+    "progressLossMultiplier", "resilience", "accel", "barMoveSpeed",
+    "movementfactor", "cleanup_delay"}
+local ROOT_SET = {}
+for _, key in ipairs(ROOT) do ROOT_SET[key] = true end
+local GROUPS = {"barSize", "minBarSize", "maxBarSize", "barPosition", "fishPosition",
+    "progress", "progressefficiency", "trueprogressefficiency", "progressLossMultiplier",
+    "resilience", "accel", "barMoveSpeed", "movementfactor"}
+local OPS = {"add", "multiply", "force", "force_add", "force_multiply", "force_final"}
+local TYPES = {[0]="nil", [1]="boolean", [3]="number", [5]="string",
+    [6]="table", [7]="function", [8]="userdata"}
+local WORDS = {"bar", "progress", "perfect", "marker", "note", "rhythm", "lane",
+    "tempo", "beat", "slash", "hit", "miss", "combo", "streak", "lock", "phase",
+    "target", "zone", "circle", "hazard", "timing", "time", "delay", "speed",
+    "velocity", "accel", "position", "direction", "move", "control", "size",
+    "width", "scale", "shrink", "decay", "count", "cooldown", "duration",
+    "active", "ready", "loaded", "pause", "enable", "disable", "complete",
+    "fail", "success", "charge", "stack", "modifier", "config", "setting",
+    "threshold", "mult", "efficiency", "resilien", "stability", "state",
+    "input", "window", "partial", "required", "amount", "minigame",
+    "power", "range", "chance", "limit", "tween", "minimum", "maximum"}
+local PRIVATE = {"user", "player", "owner", "account", "token", "secret", "password",
+    "credential", "device", "hardware", "session", "seed", "guid", "uuid", "uid",
+    "identifier", "userid", "address", "remote", "webhook", "chat", "inventory",
+    "backpack", "friend", "server", "character", "profile", "email", "ipaddress",
+    "keybind", "timestamp", "url"}
+
+local function private(lower)
+    for _, word in ipairs(PRIVATE) do
+        if lower:find(word, 1, true) then return true end
+    end
+    return false
+end
+
+local function safeKey(k)
+    if type(k) ~= "string" or #k > 64 or not k:match("^[%a_][%w_]*$") then return false end
+    local lower = k:lower()
+    if lower == "id" or lower:match("id$") then return false end
+    return not private(lower)
+end
+
+local function safeLabel(name)
+    if type(name) ~= "string" or #name > 48 or not name:match("^[%a_][%w _%-]*$") then
+        return false
+    end
+    return not private(name:lower())
+end
+
+local function allowed(k)
+    if not safeKey(k) then return false end
+    local lower = k:lower()
+    for _, word in ipairs(WORDS) do
+        if lower:find(word, 1, true) then return true end
+    end
+    return false
+end
+
+local function quick(p)
+    local out = {}
+    for _, key in ipairs(ROOT) do out["reel." .. key] = get(p, key) end
+    return out
+end
+
+local function details(p)
+    local out, seen = {}, {}
+    local values, tables, clipped = 0, 0, false
+    local function put(path, v)
+        if v == nil then return end
+        if out[path] == nil then
+            if values >= MAX_FIELDS then clipped = true; return end
+            values = values + 1
+        end
+        out[path] = v
+    end
+
+    local walk
+    local function visit(n, path, depth)
+        local t = tag(n)
+        if t == 1 or t == 3 then
+            put(path, scalar(n))
+        elseif t == 6 then
+            put(path .. ".@type", "table")
+            if depth > 0 then walk(tableValue(n), path, depth - 1) end
+        elseif t and t ~= 0 then
+            put(path .. ".@type", TYPES[t] or "other")
+        end
+    end
+
+    walk = function(q, path, depth)
+        if not q or seen[q] then return end
+        if tables >= MAX_TABLES or reads >= MAX_READS or values >= MAX_FIELDS then
+            clipped = true; return
+        end
+        local nodes, count = fields(q)
+        if not nodes then return end
+        seen[q], tables = true, tables + 1
+        if count > MAX_NODES then clipped = true end
+        local keys = {}
+        for k in pairs(nodes) do if allowed(k) then keys[#keys + 1] = k end end
+        table.sort(keys)
+        for _, k in ipairs(keys) do
+            local n = nodes[k]
+            if keyAt(n) == k then visit(n, path .. "." .. k, depth) end
+            if reads >= MAX_READS then clipped = true; break end
+        end
+        local size, base = arrayInfo(q)
+        if size and size > 0 then
+            put(path .. ".@arraySlots", size)
+            if size > MAX_ARRAY then clipped = true end
+            for i = 1, math.min(size, MAX_ARRAY) do
+                visit(base + (i - 1) * L.ValueSize, path .. "[" .. i .. "]", depth)
+            end
+        end
+    end
+
+    local list = tableAt(p, "ActivePassives")
+    local count, base = arrayInfo(list)
+    if count then
+        put("passives.@arraySlots", count)
+        if count > MAX_ARRAY then clipped = true end
+        for i = 1, math.min(count, MAX_ARRAY) do
+            local q = tableValue(base + (i - 1) * L.ValueSize)
+            if q then
+                local path = "passives[" .. i .. "]"
+                put(path .. ".PassiveName", passiveName(q) or "(unavailable)")
+                walk(tableAt(q, "config"), path .. ".config", 3)
+                walk(q, path, 3)
+                walk(tableAt(q, "env"), path .. ".env", 2)
+            end
+        end
+    end
+
+    local core = tableAt(p, "core")
+    for _, k in ipairs({"markers", "minigame", "rod", "fish"}) do
+        walk(tableAt(core, k), "core." .. k, 3)
+    end
+    walk(tableAt(p, "stats"), "reel.stats", 1)
+
+    local mods = tableAt(p, "_active_modifiers")
+    for _, group in ipairs(GROUPS) do
+        local q = tableAt(mods, group)
+        for _, op in ipairs(OPS) do
+            local count, base = arrayInfo(tableAt(q, op))
+            if count and count > 0 then
+                local path = "mods." .. group .. "." .. op
+                put(path .. ".@arraySlots", count)
+                if count > MAX_ARRAY then clipped = true end
+                for i = 1, math.min(count, MAX_ARRAY) do
+                    local n = base + (i - 1) * L.ValueSize
+                    local t = tag(n)
+                    local v = scalar(n)
+                    if v ~= nil then put(path .. "[" .. i .. "]", v)
+                    elseif t and t ~= 0 then
+                        put(path .. "[" .. i .. "].@type", TYPES[t] or "other")
+                    end
+                end
+            end
+        end
+    end
+
+    local nodes = fields(p)
+    if nodes then
+        for k, n in pairs(nodes) do
+            if allowed(k) and keyAt(n) == k and k ~= "_active_modifiers"
+                and k ~= "ActivePassives" and not ROOT_SET[k] then
+                visit(n, "reel." .. k, 2)
+            end
+        end
+    end
+    return out, clipped or reads >= MAX_READS
+end
+
+local function structure(roots)
+    local lines, seen, tables = {}, {}, 0
+    local function list(q, path, depth)
+        if not q or seen[q] or tables >= MAX_STRUCTURE then return end
+        resetReads()
+        local nodes, count = fields(q)
+        if not nodes then return end
+        seen[q], tables = true, tables + 1
+        local keys, subs, parts = {}, {}, {}
+        for k in pairs(nodes) do if safeKey(k) then keys[#keys + 1] = k end end
+        table.sort(keys)
+        for _, k in ipairs(keys) do
+            local n = nodes[k]
+            if keyAt(n) == k then
+                local t = tag(n)
+                parts[#parts + 1] = k .. ":" .. (TYPES[t] or "other")
+                if t == 6 and depth > 0 then subs[#subs + 1] = n end
+            end
+        end
+        local size = arrayInfo(q)
+        local head = path .. " [hash=" .. count .. (count > MAX_NODES and " clipped" or "")
+            .. ((size and size > 0) and (" array=" .. size) or "") .. "]"
+        lines[#lines + 1] = head .. " " .. table.concat(parts, " ")
+        for _, n in ipairs(subs) do
+            resetReads()
+            local k = keyAt(n)
+            local child = tableValue(n)
+            if k and child then list(child, path .. "." .. k, depth - 1) end
+        end
+    end
+    for _, root in ipairs(roots) do list(root[2], root[1], root[3]) end
+    return lines
+end
+
+local function reelRoots(p)
+    local roots = {{"reel", p, 0}, {"reel.core", tableAt(p, "core"), 3},
+        {"reel.stats", tableAt(p, "stats"), 1},
+        {"reel.mods", tableAt(p, "_active_modifiers"), 1}}
+    local count, base = arrayInfo(tableAt(p, "ActivePassives"))
+    if count then
+        for i = 1, math.min(count, 8) do
+            local q = tableValue(base + (i - 1) * L.ValueSize)
+            if q then roots[#roots + 1] = {"reel.passives[" .. i .. "]", q, 2} end
+        end
+    end
+    return roots
+end
+
+local function live(slot, p)
+    resetReads()
+    return keyAt(slot) == "ActiveReel" and tag(slot) == 6
+        and read("uintptr_t", slot) == p
+end
+
+local function snapshot(r, label, roots, slot, p)
+    local lines = structure(roots)
+    if #lines == 0 then return end
+    if slot and not live(slot, p) then return end
+    local text = table.concat(lines, "\n")
+    if r.structureKey[label] == text then return end
+    r.structureKey[label] = text
+    r.structure[#r.structure + 1] = "[Structure: " .. label .. "]\n" .. text
+end
+
+local function toolInfo(target)
+    local out = {}
+    pcall(function()
+        local character = player.Character
+        if not character then return end
+        for _, tool in ipairs(character:GetChildren()) do
+            if tool:IsA("Tool") and string.lower(tool.Name) == target then
+                local n = 0
+                for _, child in ipairs(tool:GetChildren()) do
+                    if n >= 48 then break end
+                    if safeLabel(child.Name) then
+                        n = n + 1
+                        out["tool.child." .. child.Name] = child.ClassName
+                    end
+                end
+                local values = tool:FindFirstChild("values")
+                if values then
+                    n = 0
+                    for _, item in ipairs(values:GetChildren()) do
+                        local name = item.Name
+                        if n >= 64 then break end
+                        if name ~= "state" and name ~= "casted" and safeLabel(name) then
+                            n = n + 1
+                            local key = "tool.values." .. name
+                            local recorded = false
+                            if item:IsA("ValueBase") then
+                                local ok, v = pcall(function() return item.Value end)
+                                if ok and (type(v) == "boolean" or finite(v)) then
+                                    out[key], recorded = v, true
+                                end
+                            end
+                            if not recorded then out[key .. ".@class"] = item.ClassName end
+                        end
+                    end
+                end
+                local ok, attributes = pcall(function() return tool:GetAttributes() end)
+                if ok and type(attributes) == "table" then
+                    n = 0
+                    for name, v in pairs(attributes) do
+                        if n >= 48 then break end
+                        if safeKey(name) and (type(v) == "boolean" or finite(v)) then
+                            n = n + 1
+                            out["tool.attr." .. name] = v
+                        end
+                    end
+                end
+                return
+            end
+        end
+    end)
+    return out
+end
+
+local function guiState()
+    local out = {}
+    local ok = pcall(function()
+        local gui = player:FindFirstChild("PlayerGui")
+        if not gui then return end
+        for _, name in ipairs({"reel", "Reel", "shakeui",
+            "TranquilityRodRhythmGame", "TranquilityRodRhythmGameUpsScroll"}) do
+            local root = gui:FindFirstChild(name)
+            if root then
+                local key = "gui." .. name
+                out[key .. ".present"] = true
+                if root:IsA("ScreenGui") then out[key .. ".enabled"] = root.Enabled end
+                if root:IsA("GuiObject") then out[key .. ".visible"] = root.Visible end
+                local counts = {notes = 0, markers = 0, targets = 0, hazards = 0}
+                local names, distinct = {}, 0
+                local descendants = root:GetDescendants()
+                for i = 1, math.min(#descendants, 256) do
+                    local item = descendants[i]
+                    if item:IsA("GuiObject") and item.Visible then
+                        local lower = item.Name:lower()
+                        if lower:find("note", 1, true) and not lower:find("container", 1, true) then
+                            counts.notes = counts.notes + 1
+                        elseif lower:find("marker", 1, true) then
+                            counts.markers = counts.markers + 1
+                        elseif lower:find("target", 1, true) or lower:find("circle", 1, true) then
+                            counts.targets = counts.targets + 1
+                        elseif lower:find("hazard", 1, true) or lower:find("blackfish", 1, true) then
+                            counts.hazards = counts.hazards + 1
+                        end
+                        local entry = names[item.Name]
+                        if entry then
+                            entry.count = entry.count + 1
+                        elseif distinct < 40 and safeLabel(item.Name) then
+                            distinct = distinct + 1
+                            names[item.Name] = {count = 1, item = item}
+                        end
+                    end
+                end
+                for category, count in pairs(counts) do out[key .. "." .. category] = count end
+                out[key .. ".descendantsClipped"] = #descendants > 256
+                for label, entry in pairs(names) do
+                    local base = key .. ".el." .. label
+                    out[base .. ".count"] = entry.count
+                    pcall(function()
+                        local item = entry.item
+                        out[base .. ".class"] = item.ClassName
+                        out[base .. ".posX"] = item.Position.X.Scale
+                        out[base .. ".posY"] = item.Position.Y.Scale
+                        out[base .. ".sizeX"] = item.Size.X.Scale
+                        out[base .. ".sizeY"] = item.Size.Y.Scale
+                        out[base .. ".rotation"] = item.Rotation
+                    end)
+                end
+            end
+        end
+    end)
+    return ok and out or {}
+end
+
+local function fmt(v)
+    if type(v) == "number" then return string.format("%.6g", v) end
+    return tostring(v)
+end
+
+local function sorted(t)
+    local keys = {}
+    for k in pairs(t) do keys[#keys + 1] = k end
+    table.sort(keys)
+    return keys
+end
+
+local function equal(a, b)
+    if type(a) == "number" and type(b) == "number" then
+        return math.abs(a - b) < 0.00001
+    end
+    return a == b
+end
+
+local function event(r, text)
+    if #r.events < MAX_EVENTS then
+        r.events[#r.events + 1] = string.format("+%.3fs %s", tick() - r.start, text)
+    else
+        r.dropped = r.dropped + 1
+    end
+end
+
+local function record(r, channel, out)
+    local past = r.last[channel] or {}
+    local changes = {}
+    for _, k in ipairs(sorted(out)) do
+        local v, a = out[k], r.stats[k]
+        local prev = past[k]
+        if not a then
+            if r.fieldCount < MAX_STATS then
+                a = {first = v, last = v, low = v, high = v, seen = 0, changes = 0}
+                r.stats[k], r.fieldCount = a, r.fieldCount + 1
+            else
+                r.truncatedFields = true
+            end
+        end
+        if a then
+            a.seen = a.seen + 1
+            if not equal(a.last, v) then a.changes = a.changes + 1 end
+            a.last = v
+            if type(v) == "number" and type(a.low) == "number" then
+                a.low, a.high = math.min(a.low, v), math.max(a.high, v)
+            end
+            if not equal(prev, v) then changes[#changes + 1] = k .. "=" .. fmt(v) end
+        end
+    end
+    for _, k in ipairs(sorted(past)) do
+        if out[k] == nil then changes[#changes + 1] = k .. "=<unavailable>" end
+    end
+    r.last[channel] = out
+    if #changes > 0 then event(r, channel .. " | " .. table.concat(changes, " | ")) end
+end
+
+local function report(r, outcome)
+    local lines = {
+        "=== " .. r.name .. " ===",
+        "Outcome: " .. outcome,
+        "Duration: " .. string.format("%.2fs", tick() - r.start),
+        scanInfo,
+        string.format("Core samples=%d; detail samples=%d; unresolved reel polls=%d; clipped detail samples=%d",
+            r.coreSamples, r.detailSamples, r.unresolved, r.clipped),
+        string.format("Max sample cost=%.3fs; dropped timeline rows=%d; field limit reached=%s",
+            r.maxCost, r.dropped, tostring(r.truncatedFields == true)),
+        "Client observations only; no server-side catch verification."
+    }
+    for _, block in ipairs(r.structure) do lines[#lines + 1] = block end
+    lines[#lines + 1] = "[Timeline]"
+    for _, line in ipairs(r.events) do lines[#lines + 1] = line end
+    lines[#lines + 1] = "[Field summary]"
+    for _, k in ipairs(sorted(r.stats)) do
+        local a = r.stats[k]
+        local range = type(a.low) == "number" and
+            (" min=" .. fmt(a.low) .. " max=" .. fmt(a.high)) or ""
+        lines[#lines + 1] = k .. " first=" .. fmt(a.first) .. " last=" .. fmt(a.last)
+            .. range .. " samples=" .. a.seen .. " changes=" .. a.changes
+    end
+    return table.concat(lines, "\n")
+end
+
+local function runTest(r)
+    cache, preferred, cacheSize = {}, nil, 0
+    local deadline = tick() + WAIT_LIMIT
+    local armed, started, seenReel, seenActive, seenEnd = false, false, false, false, false
+    local baseline, reel, lastState, lastCasted, lostAt, finishAt
+    local seenState8, wasRegistered = false, false
+    local nextDetail = 0
+    local outcome = "Timed out waiting for a new cycle"
+    local completed = false
+
+    while S.running and tick() < deadline do
+        local now = tick()
+        local equipped, state, casted = rod(r.target)
+        if not equipped then
+            if started then
+                if finishAt then break end
+                lostAt = lostAt or now
+                if now - lostAt > 1 then outcome = "Rod unequipped during cycle"; break end
+            else
+                armed = false
+                S.status = "Equip " .. r.name
+            end
+        else
+            lostAt = nil
+            resetReads()
+            local p, slot = resolveActive()
+            local idle = state == 2 or state == 3
+            if armed and not started and not p then baseline = nil end
+            if not started then
+                if not armed then
+                    if idle and not casted then
+                        armed, baseline = true, p
+                        event(r, "ARMED | state=" .. state .. " casted=" .. tostring(casted))
+                        record(r, "TOOL", toolInfo(r.target))
+                        resetReads()
+                        snapshot(r, "controller", {{"controller", controllers[1], 2}})
+                    end
+                    S.status = armed and "Waiting for manual cast" or "Wait until rod is idle"
+                elseif (state >= 4 and state <= 8) or casted or (p and p ~= baseline) then
+                    started = true
+                    deadline = now + CYCLE_LIMIT
+                    S.status = "Recording " .. r.name
+                    event(r, "CYCLE START")
+                end
+            end
+
+            if armed and (lastState ~= state or lastCasted ~= casted) then
+                event(r, "ROD | state=" .. state .. " casted=" .. tostring(casted))
+                lastState, lastCasted = state, casted
+            end
+
+            if started then
+                local sampleStart = tick()
+                if state == 8 then seenState8 = true end
+                if p and p ~= baseline then
+                    wasRegistered = true
+                    if not reel then
+                        reel, seenReel = p, true
+                        event(r, "REEL OBSERVED")
+                        resetReads()
+                        snapshot(r, "reel observed", reelRoots(p), slot, p)
+                    elseif p ~= reel then
+                        outcome = "Reel replaced before cycle settled"
+                        break
+                    end
+                    resetReads()
+                    local core = quick(p)
+                    if keyAt(slot) == "ActiveReel" and tag(slot) == 6
+                        and read("uintptr_t", slot) == p then
+                        r.coreSamples = r.coreSamples + 1
+                        record(r, "CORE", core)
+                        if core["reel.active"] == true and not seenActive then
+                            seenActive = true
+                            resetReads()
+                            snapshot(r, "reel active", reelRoots(p), slot, p)
+                        end
+                        if seenActive and core["reel.active"] == false then seenEnd = true end
+                    end
+                    if now >= nextDetail then
+                        resetReads()
+                        local detail, clipped = details(p)
+                        resetReads()
+                        if keyAt(slot) == "ActiveReel" and tag(slot) == 6
+                            and read("uintptr_t", slot) == p then
+                            r.detailSamples = r.detailSamples + 1
+                            if clipped then r.clipped = r.clipped + 1 end
+                            record(r, "DETAIL", detail)
+                        end
+                    end
+                else
+                    if wasRegistered then
+                        event(r, "REEL REGISTRATION LOST")
+                        wasRegistered = false
+                    end
+                    if state == 7 or state == 8 then r.unresolved = r.unresolved + 1 end
+                end
+
+                if now >= nextDetail then
+                    record(r, "GUI", guiState())
+                    record(r, "TOOL", toolInfo(r.target))
+                    nextDetail = now + DETAIL_INTERVAL
+                end
+                r.maxCost = math.max(r.maxCost, tick() - sampleStart)
+
+                if state == 9 then
+                    finishAt = finishAt or now
+                    outcome, completed = "Rod reached end state (9)", true
+                elseif idle and not finishAt then
+                    if seenActive or seenEnd or seenState8 then
+                        finishAt = finishAt or now
+                        outcome = seenReel and "Reel lifecycle returned to idle"
+                            or "Rod returned from minigame state; no validated internal reel"
+                        completed = true
+                    else
+                        finishAt = finishAt or now
+                        outcome, completed = "Returned to idle without validated reel or end state", false
+                    end
+                elseif finishAt and not idle then
+                    break
+                end
+                if finishAt and now - finishAt >= 0.5 then break end
+            end
+        end
+        task.wait(INTERVAL)
+    end
+    if started and not finishAt and tick() >= deadline then outcome = "Cycle timed out" end
+    if not S.running then return end
+    S.results[#S.results + 1] = report(r, outcome)
+    S.status = completed and "Ready" or "Incomplete - retry when ready"
+    local suffix = completed and " test completed" or " test incomplete"
+    message(r.name .. suffix)
+end
+
+local function startTest()
+    if S.busy then message("A test is already running."); return end
+    local raw = UI.GetValue(INPUT)
+    if type(raw) ~= "string" then raw = "" end
+    local name = raw:match("^%s*(.-)%s*$")
+    if #name == 0 or #name > 80 or not name:match("^[%a%d][%w %p]*$") then
+        message("Enter the exact rod name."); return
+    end
+    local r = {name = name, target = name:lower(), start = tick(), events = {}, last = {},
+        stats = {}, coreSamples = 0, detailSamples = 0, unresolved = 0, clipped = 0,
+        dropped = 0, fieldCount = 0, maxCost = 0, structure = {}, structureKey = {}}
+    S.busy, S.status = true, "Waiting for rod"
+    message("Test started")
+    task.spawn(function()
+        task.wait()
+        local ok = pcall(runTest, r)
+        if not ok and S.running then
+            S.results[#S.results + 1] = report(r, "Diagnostic runtime error")
+            S.status = "Error - retry when ready"
+            message("Test interrupted. Partial result retained.")
+        end
+        S.busy = false
+        cache, frame, cacheSize = {}, {}, 0
+    end)
+end
+
+local function copyResult()
+    if #S.results == 0 then message("No completed or partial results yet."); return end
+    local text = table.concat(S.results, "\n\n")
+    local ok, result = pcall(setclipboard, text)
+    if ok and result ~= false then
+        message("Copied " .. #S.results .. " test result(s).")
+    else
+        message("Could not copy results.")
+    end
+end
+
+print("Scanning, please wait...")
+task.spawn(function()
+    task.wait()
+    local ok, ready = pcall(scan)
+    if not S.running then return end
+    if not ok or not ready then
+        message("Scan failed. No validated reel controller. Check Matcha compatibility and rerun.", 10)
+        return
+    end
+    S.status = "Ready"
+    pcall(UI.RemoveTab, TAB)
+    UI.AddTab(TAB, function(tab)
+        if not S.running then return end
+        local controls = tab:Section("Test", "Left")
+        controls:InputText(INPUT, "Rod Name", "")
+        controls:Button("Start Test", startTest)
+        controls:Button("Copy Result", copyResult)
+        controls:Text("Status: " .. S.status)
+        controls:Text("Saved tests: " .. #S.results)
+    end)
+    message("Diagnostic Loaded")
+end)
